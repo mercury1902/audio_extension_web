@@ -110,28 +110,77 @@ function parseAudioHeader(arrayBuffer) {
     return null;
   }
 
-  // WAV: RIFF .... WAVE
+  // WAV: RIFF .... WAVE (including exact PCM zero-pad bit-depth inspection)
   if (readAscii(view, 0, 4) === "RIFF" && readAscii(view, 8, 4) === "WAVE") {
     let offset = 12;
+    let audioFormat = 0;
+    let channels = 0;
+    let sampleRate = 0;
+    let bitDepth = 0;
+    let effectiveBitDepth = 0;
+    let isZeroPadded = false;
+
     while (offset + 8 <= view.byteLength) {
       const chunkId = readAscii(view, offset, 4);
       const chunkSize = view.getUint32(offset + 4, true);
       offset += 8;
 
       if (chunkId === "fmt " && offset + 16 <= view.byteLength) {
-        const channels = view.getUint16(offset + 2, true);
-        const sampleRate = view.getUint32(offset + 4, true);
-        const bitDepth = view.getUint16(offset + 14, true);
-        return {
-          sampleRate: sampleRate > 0 ? sampleRate : 0,
-          bitDepth: bitDepth > 0 ? bitDepth : 0,
-          channels: channels > 0 ? channels : 0,
-          md5: "",
-        };
+        audioFormat = view.getUint16(offset, true);
+        channels = view.getUint16(offset + 2, true);
+        sampleRate = view.getUint32(offset + 4, true);
+        bitDepth = view.getUint16(offset + 14, true);
+        if (audioFormat === 0xfffe && offset + 26 <= view.byteLength) {
+          if (view.getUint16(offset + 24, true) === 1) audioFormat = 1;
+        }
+      } else if (chunkId === "data" && audioFormat === 1 && bitDepth >= 16) {
+        const bps = bitDepth >> 3;
+        if (bps >= 2 && bps <= 4) {
+          const avail = Math.min(chunkSize, view.byteLength - offset);
+          const total = Math.floor(avail / bps);
+          const stride = Math.max(1, Math.floor(total / 40000));
+          let orMask = 0;
+          let nonZero = 0;
+          for (let s = 0; s < total; s += stride) {
+            const p = offset + s * bps;
+            const v =
+              bps === 2
+                ? view.getUint16(p, true)
+                : bps === 3
+                ? view.getUint8(p) | (view.getUint8(p + 1) << 8) | (view.getUint8(p + 2) << 16)
+                : view.getUint32(p, true);
+            if (v !== 0) {
+              orMask |= v;
+              nonZero += 1;
+            }
+          }
+          if (nonZero >= 32 && orMask !== 0) {
+            let tz = 0;
+            let m = orMask >>> 0;
+            while ((m & 1) === 0 && tz < bitDepth) {
+              m >>>= 1;
+              tz += 1;
+            }
+            effectiveBitDepth = Math.max(1, bitDepth - tz);
+            isZeroPadded = bitDepth >= 24 && effectiveBitDepth <= bitDepth - 4;
+          }
+        }
+        break;
       }
 
       offset += chunkSize + (chunkSize % 2);
       if (chunkSize === 0) break;
+    }
+
+    if (sampleRate > 0 || bitDepth > 0) {
+      return {
+        sampleRate,
+        bitDepth,
+        channels,
+        md5: "",
+        effectiveBitDepth,
+        isZeroPadded,
+      };
     }
     return null;
   }
@@ -153,7 +202,7 @@ function resolveLocalFileMeta(url, tabId) {
       const size = blob && blob.size > 0 ? blob.size : 0;
       let header = null;
       try {
-        const headBuf = await blob.slice(0, 65536).arrayBuffer();
+        const headBuf = await blob.slice(0, 262144).arrayBuffer();
         header = parseAudioHeader(headBuf);
       } catch {
         // Ignore header parse errors
@@ -163,6 +212,8 @@ function resolveLocalFileMeta(url, tabId) {
         size,
         sampleRate: header?.sampleRate || 0,
         bitDepth: header?.bitDepth || 0,
+        effectiveBitDepth: header?.effectiveBitDepth || 0,
+        isZeroPadded: Boolean(header?.isZeroPadded),
         channels: header?.channels || 0,
         md5: header?.md5 || "",
       };
@@ -185,6 +236,8 @@ function resolveLocalFileMeta(url, tabId) {
             peakKbps: Math.max(existing.peakKbps || 0, kbps),
             nativeSampleRate: meta.sampleRate,
             nativeBitDepth: meta.bitDepth,
+            effectiveBitDepth: meta.effectiveBitDepth || existing.effectiveBitDepth || 0,
+            isZeroPadded: meta.isZeroPadded || Boolean(existing.isZeroPadded),
             nativeChannels: meta.channels,
             nativeMd5: meta.md5,
             updatedAt: Date.now(),
@@ -486,6 +539,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         host: p.host || "",
         nativeSampleRate: bgMeta?.sampleRate || existing?.nativeSampleRate || 0,
         nativeBitDepth: bgMeta?.bitDepth || existing?.nativeBitDepth || 0,
+        effectiveBitDepth: bgMeta?.effectiveBitDepth || existing?.effectiveBitDepth || 0,
+        isZeroPadded: Boolean(bgMeta?.isZeroPadded || existing?.isZeroPadded),
         nativeChannels: bgMeta?.channels || existing?.nativeChannels || 0,
         nativeMd5: bgMeta?.md5 || existing?.nativeMd5 || "",
         updatedAt: Date.now(),
@@ -664,6 +719,22 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           nativeSampleRate: message.nativeSampleRate || 0,
           fftSize: message.fftSize || 4096,
         });
+        if (resp?.ok && message.tabId != null && resp.effectiveBitDepth > 0) {
+          const key = `tab_${message.tabId}`;
+          chrome.storage.session.get(key, (res) => {
+            const existing = res[key];
+            if (!existing) return;
+            chrome.storage.session.set({
+              [key]: {
+                ...existing,
+                nativeBitDepth: resp.nativeBitDepth || existing.nativeBitDepth || 0,
+                effectiveBitDepth: resp.effectiveBitDepth,
+                isZeroPadded: Boolean(resp.isZeroPadded),
+                updatedAt: Date.now(),
+              },
+            });
+          });
+        }
         sendResponse(resp || { ok: false, error: "Empty response from scanner" });
       } catch (err) {
         sendResponse({ ok: false, error: err?.message || String(err) });

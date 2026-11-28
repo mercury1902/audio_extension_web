@@ -250,6 +250,7 @@
     .pill-codec { background: #1a2633; color: #6bb2ed; border-color: #345270; }
     .pill-direct { background: #1f2b22; color: #82cfa0; border-color: #365941; }
     .pill-native { background: #1a2f26; color: #7be0b4; border-color: #2e664f; }
+    .pill-padded { background: #3b1e1e; color: #f59b9b; border-color: #8c3838; }
     .pill-nonmse { background: #302616; color: #e6b865; border-color: #5e4a26; }
     .pill-probe { background: #2c1e33; color: #cf9be8; border-color: #573a66; }
 
@@ -362,6 +363,11 @@
       color: #82e0a5;
       border-color: #35704a;
     }
+    .probe-badge.is-drop {
+      background: #2b2618;
+      color: #f0c678;
+      border-color: #6b5626;
+    }
     .probe-name {
       font-size: 12.5px;
       font-weight: 700;
@@ -439,12 +445,56 @@
       background: #161616;
       border-top: 1px solid #2c2c2c;
     }
+    .ebu-strip {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      background: #1d2229;
+      border-top: 1px solid #2e3844;
+      font-size: 10.5px;
+      color: #8fa6bd;
+    }
+    .ebu-cell {
+      padding: 3px 6px;
+      border-right: 1px solid #2c3540;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      text-align: center;
+    }
+    .ebu-cell:last-child { border-right: none; }
+    .ebu-cell strong { color: #d8ebff; font-weight: 700; }
+
     canvas.probe-wf-canvas {
       width: 100%;
-      height: 220px;
+      height: 243px;
       display: block;
       background: #181818;
       cursor: crosshair;
+    }
+
+    .drop-overlay {
+      position: fixed;
+      inset: 0;
+      z-index: 9999;
+      background: rgba(16, 22, 30, 0.9);
+      border: 3px dashed #5294cf;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+      pointer-events: none;
+      text-align: center;
+    }
+    .drop-overlay-title {
+      font-size: 18px;
+      font-weight: 700;
+      color: #8cc6ff;
+      letter-spacing: 0.3px;
+    }
+    .drop-overlay-sub {
+      font-size: 12.5px;
+      color: #b4c8dc;
     }
 
     .fft-meta {
@@ -521,7 +571,9 @@
         Audible tabs only
       </label>
       <button id="btnRefresh" class="btn-ghost">Refresh</button>
+      <button id="btnOpenLocalFile" class="btn-scan" title="Open or drag &amp; drop local FLAC/WAV/MP3 files directly">+ Open File</button>
       <button id="btnPickFft" class="btn-primary">+ Add FFT Probe</button>
+      <input type="file" id="localFileInput" class="hidden" multiple accept="audio/*,.flac,.wav,.mp3,.m4a,.aac,.ogg,.opus,.webm" />
     </div>
   </div>
 
@@ -559,9 +611,10 @@
 
     <div id="probesEmpty" class="probes-empty">
       No active spectral probes.<br />
-      Click <strong>+ Add FFT Probe</strong> (or <strong>Probe FFT</strong> / <strong>Scan Full</strong> on any tab panel above) to inspect <strong>Spectrum (Lin/Log 31-Band)</strong>, <strong>Stereo L/R + Phase + LUFS</strong>, and <strong>Waterfall (Spek)</strong> side-by-side.<br />
-      <span style="font-size:11px; color:#757575;">Tip: In Chrome's picker, choose a tab under <em>Chrome Tab</em> and keep <strong>Share tab audio</strong> enabled.</span>
-      <div class="probes-empty-actions">
+      Click <strong>+ Add FFT Probe</strong>, click <strong>+ Open File</strong>, or <strong>drag &amp; drop local audio files (FLAC / WAV / MP3)</strong> anywhere on this page for instant Full-Track FFT, Zero-Pad Bit-Depth &amp; EBU R128 analysis.<br />
+      <span style="font-size:11px; color:#757575;">Tip: For live Chrome tab capture, choose a tab under <em>Chrome Tab</em> and keep <strong>Share tab audio</strong> enabled.</span>
+      <div class="probes-empty-actions" style="display:flex; justify-content:center; gap:8px;">
+        <button id="btnOpenFileInline" class="btn-scan">+ Open Local File</button>
         <button id="btnAddProbeInline" class="btn-primary">+ Add FFT Probe</button>
       </div>
     </div>
@@ -571,9 +624,15 @@
 
   <div class="statusbar">
     <span id="dashStatusLeft">Ready | Audible: 0 | Streams: 0 | FFT Probes: 0</span>
-    <span id="dashStatusRight">FFT 4096-pt | BS.1770-4 LUFS | Stereo Phase | Spek Waterfall</span>
+    <span id="dashStatusRight">FFT 4096-pt | EBU R128 (I/S/LRA/PLR) | Zero-Pad Check | Spek Waterfall</span>
   </div>
 
+  <div id="dropOverlay" class="drop-overlay hidden">
+    <div class="drop-overlay-title">Drop Audio File(s) to Analyze</div>
+    <div class="drop-overlay-sub">FLAC / WAV / MP3 / OGG / M4A — Instant Hi-Res Full-Track Spectrogram, Zero-Pad Check &amp; EBU R128</div>
+  </div>
+
+  <script src="audio_analyzer.js"></script>
   <script src="bitrate_chart.js"></script>
   <script src="dashboard.js"></script>
 </body>

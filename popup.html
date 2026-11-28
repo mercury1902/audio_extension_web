@@ -75,6 +75,11 @@
       color: #67d188;
       border: 1px solid #2f5e3b;
     }
+    .native-tag.is-padded {
+      background: #3b1e1e;
+      color: #f59b9b;
+      border-color: #8c3838;
+    }
 
     /* Native Flat Buttons & Selects */
     button {
@@ -295,6 +300,26 @@
       cursor: crosshair;
     }
 
+    .ebu-strip {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      background: #1d2229;
+      border: 1px solid #303a45;
+      border-top: none;
+      font-size: 10px;
+      color: #8fa6bd;
+    }
+    .ebu-cell {
+      padding: 3px 5px;
+      border-right: 1px solid #2c3540;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      text-align: center;
+    }
+    .ebu-cell:last-child { border-right: none; }
+    .ebu-cell strong { color: #d8ebff; font-weight: 700; }
+
     .fft-meta-strip {
       display: grid;
       grid-template-columns: 1fr 1fr 1fr;
@@ -313,6 +338,32 @@
     }
     .fft-meta-cell:last-child { border-right: none; text-align: right; }
     .fft-meta-cell strong { color: #e6e6e6; }
+
+    .drop-overlay {
+      position: fixed;
+      inset: 0;
+      z-index: 9999;
+      background: rgba(16, 22, 30, 0.92);
+      border: 2px dashed #5294cf;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      pointer-events: none;
+      text-align: center;
+      padding: 16px;
+    }
+    .drop-overlay-title {
+      font-size: 14px;
+      font-weight: 700;
+      color: #8cc6ff;
+      letter-spacing: 0.3px;
+    }
+    .drop-overlay-sub {
+      font-size: 11px;
+      color: #b0c4d8;
+    }
 
     .verdict {
       margin-top: 6px;
@@ -380,7 +431,7 @@
 
     <div id="emptyState" class="empty">
       No audio stream detected on this tab.<br />
-      Press <strong>F5</strong> to reload and play audio (FFT Spectrum &amp; Waterfall below still work).
+      Press <strong>F5</strong> to reload, or <strong>drag &amp; drop an audio file</strong> (FLAC/WAV/MP3) here for instant Full-Track Scan.
     </div>
 
     <div id="liveView" class="live-view hidden">
@@ -428,6 +479,12 @@
       <div class="pane-body">
         <canvas id="fftCanvas" width="436" height="120"></canvas>
         <canvas id="meterCanvas" width="436" height="38"></canvas>
+        <div class="ebu-strip" title="EBU R128 Broadcast Loudness Metrics">
+          <div class="ebu-cell">I: <strong id="ebuIntVal">—</strong></div>
+          <div class="ebu-cell"><span id="ebuStLbl">S</span>: <strong id="ebuStVal">—</strong></div>
+          <div class="ebu-cell">LRA: <strong id="ebuLraVal">—</strong></div>
+          <div class="ebu-cell">PLR: <strong id="ebuPlrVal">—</strong></div>
+        </div>
         <div class="fft-meta-strip">
           <div class="fft-meta-cell">Cutoff: <strong id="cutoffVal">—</strong></div>
           <div class="fft-meta-cell">Time: <strong id="sampleTimeVal">0.0s</strong></div>
@@ -479,6 +536,12 @@
     </div>
   </div>
 
+  <div id="dropOverlay" class="drop-overlay hidden">
+    <div class="drop-overlay-title">Drop Audio File to Analyze</div>
+    <div class="drop-overlay-sub">FLAC / WAV / MP3 / OGG / M4A — Instant Full-Track FFT, Zero-Pad &amp; EBU R128</div>
+  </div>
+
+  <script src="audio_analyzer.js"></script>
   <script src="bitrate_chart.js"></script>
   <script src="popup.js"></script>
 </body>

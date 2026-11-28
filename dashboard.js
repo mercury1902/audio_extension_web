@@ -1,5 +1,8 @@
+const AA = globalThis.AudioAnalyzer;
+
 let cachedTabs = [];
 let onlyAudible = false;
+let dragDepth = 0;
 
 // Manage multiple concurrent FFT spectral probes (live local, remote popup, and offline full-scan)
 const probes = new Map(); // probeId -> SpectralProbe
@@ -61,7 +64,7 @@ const LOG_31_LABELS = [
 
 const WF_WIDTH = 540;
 const WF_HEIGHT = 204;
-const WF_COLS_PER_SEC = 28;
+const WF_COLS_PER_SEC = 30; // Exact 18.0s window matching offscreen 30 cols/sec ring buffer
 const WF_MAX_DB = -24;
 const WF_GAMMA = 0.72;
 
@@ -77,6 +80,13 @@ function formatDurationPrecise(sec) {
   const m = Math.floor(s / 60);
   const rem = (s - m * 60).toFixed(1).padStart(4, "0");
   return `${m}:${rem}`;
+}
+
+function formatBitDepthLabel(declared, effective, isZeroPadded) {
+  if (!declared) return "";
+  if (isZeroPadded && effective > 0) return `${effective}→${declared} PAD`;
+  if (effective > 0 && effective === declared) return `${effective}/${declared}-bit`;
+  return `${declared}-bit`;
 }
 
 function buildPaletteLut(stops) {
@@ -428,7 +438,7 @@ function updateBottomStatusBar() {
   const firstProbe = probes.values().next().value;
   const fftLabel = firstProbe ? `${firstProbe.fftSize}-pt` : `${DEFAULT_FFT_SIZE}-pt`;
   document.getElementById("dashStatusRight").textContent =
-    `FFT ${fftLabel} | ${srText} | BS.1770-4 LUFS | Stereo Phase | Spek Waterfall`;
+    `FFT ${fftLabel} | ${srText} | EBU R128 (I/S/LRA/PLR) | Zero-Pad Check | Spek Waterfall`;
 }
 
 // ---------- SpectralProbe ----------
@@ -439,6 +449,8 @@ class SpectralProbe {
     this.seq = options.seq || 0;
     this.isRemote = Boolean(options.isRemote);
     this.isFullScan = Boolean(options.isFullScan);
+    this.isDroppedFile = Boolean(options.isDroppedFile);
+    this.droppedArrayBuffer = options.droppedArrayBuffer || null;
     this.fullScanData = options.fullScanData || null;
     this.rawLabel = options.rawLabel || "Tab audio";
     this.linkedTabId = options.linkedTabId ?? null;
@@ -484,12 +496,16 @@ class SpectralProbe {
     this.rawRmsL = -100;
     this.rawRmsR = -100;
     this.truePeakDbtp = -100;
+    this.maxTruePeakDbtp = -140;
     this.crestDb = null;
     this.phaseCorr = null;
     this.momentaryLufs = null;
+    this.shortTermLufs = null;
+    this.maxShortTermLufs = null;
     this.integratedLufs = null;
-    this.momentaryBlocks = [];
-    this.gatedBlocks = [];
+    this.lraLu = null;
+    this.plrDb = null;
+    this.ebuTracker = new AA.EbuR128Tracker(ANALYSIS_MS);
 
     this.smoothPeakL = -100;
     this.smoothPeakR = -100;
@@ -546,8 +562,16 @@ class SpectralProbe {
     el.className = "probe-card";
     el.dataset.probeId = this.id;
 
-    const badgeText = this.isFullScan ? "FULL SCAN" : this.isRemote ? "POPUP" : `#${this.seq}`;
-    const badgeClass = this.isFullScan
+    const badgeText = this.isDroppedFile
+      ? "LOCAL FILE"
+      : this.isFullScan
+      ? "FULL SCAN"
+      : this.isRemote
+      ? "POPUP"
+      : `#${this.seq}`;
+    const badgeClass = this.isDroppedFile
+      ? "probe-badge is-drop"
+      : this.isFullScan
       ? "probe-badge is-fullscan"
       : this.isRemote
       ? "probe-badge is-popup"
@@ -582,6 +606,12 @@ class SpectralProbe {
             </div>
             <canvas class="probe-canvas js-bar-canvas" width="540" height="182"></canvas>
             <canvas class="probe-meter-canvas js-meter-canvas" width="540" height="38"></canvas>
+            <div class="ebu-strip" title="EBU R128 Broadcast Loudness Metrics">
+              <div class="ebu-cell">I: <strong class="js-ebu-int">—</strong></div>
+              <div class="ebu-cell"><span class="js-ebu-st-lbl">${this.isFullScan ? "MaxS" : "S"}</span>: <strong class="js-ebu-st">—</strong></div>
+              <div class="ebu-cell">LRA: <strong class="js-ebu-lra">—</strong></div>
+              <div class="ebu-cell">PLR: <strong class="js-ebu-plr">—</strong></div>
+            </div>
           </div>
           <div class="chart-pane">
             <div class="chart-pane-head">
@@ -609,7 +639,7 @@ class SpectralProbe {
                 </select>
               </div>
             </div>
-            <canvas class="probe-wf-canvas js-wf-canvas" width="540" height="220"></canvas>
+            <canvas class="probe-wf-canvas js-wf-canvas" width="540" height="243"></canvas>
           </div>
         </div>
 
@@ -641,6 +671,11 @@ class SpectralProbe {
     this.bitrateRefEl = el.querySelector(".js-bitrate-ref");
     this.srEl = el.querySelector(".js-sr");
     this.verdictEl = el.querySelector(".js-verdict");
+    this.ebuIntEl = el.querySelector(".js-ebu-int");
+    this.ebuStLblEl = el.querySelector(".js-ebu-st-lbl");
+    this.ebuStEl = el.querySelector(".js-ebu-st");
+    this.ebuLraEl = el.querySelector(".js-ebu-lra");
+    this.ebuPlrEl = el.querySelector(".js-ebu-plr");
 
     this.wfFftSelect = el.querySelector(".js-wf-fft");
     if (this.wfFftSelect) {
@@ -738,6 +773,11 @@ class SpectralProbe {
       return;
     }
 
+    if (this.isDroppedFile && this.droppedArrayBuffer) {
+      rescanDroppedProbe(this, valid);
+      return;
+    }
+
     if (this.isFullScan && this.linkedTabId != null) {
       runFullTrackScanForTab(this.linkedTabId, null, valid);
       return;
@@ -778,12 +818,17 @@ class SpectralProbe {
     this.heldPeakL = this.smoothPeakL;
     this.heldPeakR = this.smoothPeakR;
     this.truePeakDbtp = resp.truePeakDbtp ?? -100;
+    this.maxTruePeakDbtp = resp.maxTruePeakDbtp ?? resp.truePeakDbtp ?? -100;
     this.crestDb = resp.crestDb ?? null;
     this.phaseCorr = resp.phaseCorr ?? null;
     this.smoothPhase = resp.phaseCorr ?? 0;
     this.hasPhase = resp.phaseCorr != null;
     this.momentaryLufs = resp.momentaryLufs ?? null;
+    this.shortTermLufs = resp.shortTermLufs ?? null;
+    this.maxShortTermLufs = resp.maxShortTermLufs ?? resp.shortTermLufs ?? null;
     this.integratedLufs = resp.integratedLufs ?? null;
+    this.lraLu = resp.lraLu ?? null;
+    this.plrDb = resp.plrDb ?? null;
 
     this.wfTitleEl.textContent = `Full-Track Spectrogram (0:00 → ${formatDuration(resp.duration)})`;
     this.loadFullScanWaterfall(resp.wfCols);
@@ -989,11 +1034,21 @@ class SpectralProbe {
     }
   }
 
-  pushWaterfallColumn(freqArr) {
+  hydrateWaterfall(historyCols) {
+    this.clearWaterfall();
+    if (!Array.isArray(historyCols) || !historyCols.length) return;
+    const start = Math.max(0, historyCols.length - WF_WIDTH);
+    for (let i = start; i < historyCols.length; i++) {
+      this.pushWaterfallColumn(historyCols[i], true);
+    }
+  }
+
+  pushWaterfallColumn(freqArr, isQuantizedByte = false) {
     if (!freqArr || !freqArr.length) return;
     const srcLen = freqArr.length;
     const data = this.wfColImg.data;
     const lut = (WF_PALETTES[this.wfPaletteName] || WF_PALETTES.inferno).lut;
+    const histSpan = MAX_DB - MIN_DB;
 
     for (let y = 0; y < WF_HEIGHT; y++) {
       const freqTop = 1 - y / WF_HEIGHT;
@@ -1002,8 +1057,16 @@ class SpectralProbe {
       const bEnd = Math.min(srcLen - 1, Math.max(bStart, Math.ceil(freqTop * (srcLen - 1))));
 
       let maxDb = -140;
-      for (let b = bStart; b <= bEnd; b++) {
-        if (freqArr[b] > maxDb) maxDb = freqArr[b];
+      if (isQuantizedByte) {
+        let maxByte = 0;
+        for (let b = bStart; b <= bEnd; b++) {
+          if (freqArr[b] > maxByte) maxByte = freqArr[b];
+        }
+        maxDb = maxByte > 0 ? MIN_DB + (maxByte / 255) * histSpan : -140;
+      } else {
+        for (let b = bStart; b <= bEnd; b++) {
+          if (freqArr[b] > maxDb) maxDb = freqArr[b];
+        }
       }
       this.wfColRaw[y] = maxDb;
     }
@@ -1058,10 +1121,15 @@ class SpectralProbe {
     this.activeSeconds = 0;
     this.crestDb = null;
     this.phaseCorr = null;
+    this.truePeakDbtp = -100;
+    this.maxTruePeakDbtp = -140;
     this.momentaryLufs = null;
+    this.shortTermLufs = null;
+    this.maxShortTermLufs = null;
     this.integratedLufs = null;
-    this.momentaryBlocks = [];
-    this.gatedBlocks = [];
+    this.lraLu = null;
+    this.plrDb = null;
+    if (this.ebuTracker) this.ebuTracker.reset();
     this.smoothMax = null;
     this.smoothCutoffHz = null;
   }
@@ -1106,10 +1174,15 @@ class SpectralProbe {
     this.rawRmsL = payload.rmsLDbfs ?? payload.rmsDbfs ?? -100;
     this.rawRmsR = payload.rmsRDbfs ?? payload.rmsDbfs ?? -100;
     this.truePeakDbtp = payload.truePeakDbtp ?? Math.max(this.rawPeakL, this.rawPeakR);
+    this.maxTruePeakDbtp = payload.maxTruePeakDbtp ?? this.truePeakDbtp;
     this.crestDb = payload.crestDb ?? null;
     this.phaseCorr = payload.phaseCorr ?? null;
     this.momentaryLufs = payload.momentaryLufs ?? null;
+    this.shortTermLufs = payload.shortTermLufs ?? null;
+    this.maxShortTermLufs = payload.maxShortTermLufs ?? null;
     this.integratedLufs = payload.integratedLufs ?? null;
+    this.lraLu = payload.lraLu ?? null;
+    this.plrDb = payload.plrDb ?? null;
 
     if (payload.liveBins) {
       this._accumulateWaterfallBins(payload.liveBins);
@@ -1179,29 +1252,14 @@ class SpectralProbe {
     if (this.kAnalyserL && this.kAnalyserR && this.kTimeDataL && this.kTimeDataR) {
       this.kAnalyserL.getFloatTimeDomainData(this.kTimeDataL);
       this.kAnalyserR.getFloatTimeDomainData(this.kTimeDataR);
-      let kSumL = 0;
-      let kSumR = 0;
-      const kn = this.kTimeDataL.length;
-      for (let i = 0; i < kn; i++) {
-        kSumL += this.kTimeDataL[i] * this.kTimeDataL[i];
-        kSumR += this.kTimeDataR[i] * this.kTimeDataR[i];
-      }
-      const zFrame = kSumL / kn + kSumR / kn;
-      this.momentaryBlocks.push(zFrame);
-      if (this.momentaryBlocks.length > 4) this.momentaryBlocks.shift();
-
-      let momSum = 0;
-      for (let i = 0; i < this.momentaryBlocks.length; i++) momSum += this.momentaryBlocks[i];
-      const z400 = momSum / this.momentaryBlocks.length;
-      if (z400 > 1e-10) {
-        this.momentaryLufs = -0.691 + 10 * Math.log10(z400);
-      }
-
-      if (this.momentaryBlocks.length >= 3) {
-        this.gatedBlocks.push(z400);
-        if (this.gatedBlocks.length > 6000) this.gatedBlocks.shift();
-        this.integratedLufs = computeGatedIntegratedLufs(this.gatedBlocks);
-      }
+      const ebu = this.ebuTracker.pushFrame(this.kTimeDataL, this.kTimeDataR, this.truePeakDbtp);
+      this.momentaryLufs = ebu.momentaryLufs;
+      this.shortTermLufs = ebu.shortTermLufs;
+      this.maxShortTermLufs = ebu.maxShortTermLufs;
+      this.integratedLufs = ebu.integratedLufs;
+      this.lraLu = ebu.lraLu;
+      this.plrDb = ebu.plrDb;
+      this.maxTruePeakDbtp = ebu.maxTruePeakDbtp;
     }
   }
 
@@ -1614,10 +1672,9 @@ class SpectralProbe {
     // Right-side 2-line broadcast readout
     const tpStr = this.truePeakDbtp > -90 ? `${this.truePeakDbtp.toFixed(1)}` : "-∞";
     const drStr = this.crestDb != null ? `${this.crestDb.toFixed(1)}` : "—";
-    const hasInt = this.integratedLufs != null;
-    const lufsVal = hasInt ? this.integratedLufs : this.momentaryLufs;
-    const lufsTag = hasInt ? "I" : "M";
-    const lufsStr = lufsVal != null ? `${lufsTag} ${lufsVal.toFixed(1)} LUFS` : "LUFS —";
+    const momVal = this.momentaryLufs ?? this.integratedLufs;
+    const momTag = this.isFullScan ? "MaxM" : "M";
+    const momStr = momVal != null ? `${momTag} ${momVal.toFixed(1)} LUFS` : "M —";
     const phStr = this.hasPhase
       ? `${this.smoothPhase >= 0 ? "+" : ""}${this.smoothPhase.toFixed(2)}`
       : "—";
@@ -1628,7 +1685,7 @@ class SpectralProbe {
     ctx.fillStyle = this.truePeakDbtp > -0.2 ? "#f29696" : "#b8b8b8";
     ctx.fillText(`TP ${tpStr} dBTP | DR ${drStr} dB`, w - 6, 11);
     ctx.fillStyle = "#96c7f2";
-    ctx.fillText(`${lufsStr} | Φ ${phStr}`, w - 6, 27);
+    ctx.fillText(`${momStr} | Φ ${phStr}`, w - 6, 27);
   }
 
   _getWaterfallLayout(w, h) {
@@ -1643,7 +1700,7 @@ class SpectralProbe {
 
   drawWaterfallChart(nyquist) {
     const ctx = this.wfViewCtx;
-    const { w, h } = syncCanvasDpr(this.wfViewCanvas, ctx, 540, 220);
+    const { w, h } = syncCanvasDpr(this.wfViewCanvas, ctx, 540, 243);
     const { padLeft, padTop, plotW, plotH } = this._getWaterfallLayout(w, h);
     const isFull = this.isFullScan && this.fullScanData;
     const totalSec = isFull ? this.fullScanData.duration : WF_WIDTH / WF_COLS_PER_SEC;
@@ -1875,14 +1932,36 @@ class SpectralProbe {
         : `${this.activeSeconds.toFixed(1)}s`;
     this.srEl.textContent = `${(this.sampleRate / 1000).toFixed(1)} kHz`;
 
+    // Update EBU R128 4-cell readout strip
+    if (this.ebuIntEl) {
+      this.ebuStLblEl.textContent = this.isFullScan ? "MaxS" : "S";
+      this.ebuIntEl.textContent =
+        this.integratedLufs != null ? `${this.integratedLufs.toFixed(1)}` : "—";
+      const stVal = this.isFullScan
+        ? (this.maxShortTermLufs ?? this.shortTermLufs)
+        : this.shortTermLufs;
+      this.ebuStEl.textContent = stVal != null ? `${stVal.toFixed(1)}` : "—";
+      this.ebuLraEl.textContent = this.lraLu != null ? `${this.lraLu.toFixed(1)} LU` : "—";
+      this.ebuPlrEl.textContent = this.plrDb != null ? `${this.plrDb.toFixed(1)} dB` : "—";
+    }
+
     const linkedTab = this.getLinkedTab();
-    const layer1Codec = linkedTab?.telemetry?.codec || "";
-    const reportedKbps = linkedTab?.telemetry?.avgKbps || 0;
-    if (linkedTab?.telemetry) {
+    const fs = this.fullScanData;
+    const layer1Codec = (this.isDroppedFile ? fs?.codec : linkedTab?.telemetry?.codec || fs?.codec) || "";
+    const reportedKbps = (this.isDroppedFile ? fs?.avgKbps : linkedTab?.telemetry?.avgKbps || fs?.avgKbps) || 0;
+    const declBits = fs?.nativeBitDepth || linkedTab?.telemetry?.nativeBitDepth || 0;
+    const effBits = fs?.effectiveBitDepth || linkedTab?.telemetry?.effectiveBitDepth || 0;
+    const isZeroPadded = Boolean(fs?.isZeroPadded || linkedTab?.telemetry?.isZeroPadded);
+
+    if (this.isDroppedFile && fs) {
+      const ratePart = reportedKbps > 0 ? ` ${reportedKbps} kbps` : "";
+      const bitLbl = formatBitDepthLabel(declBits, effBits, isZeroPadded);
+      const bitsPart = bitLbl ? ` (${bitLbl})` : "";
+      this.bitrateRefEl.innerHTML = `File: <strong>${esc(layer1Codec.toUpperCase())}${ratePart}${bitsPart}</strong>`;
+    } else if (linkedTab?.telemetry) {
       const ratePart = reportedKbps > 0 ? ` ${reportedKbps} kbps` : " LIVE";
-      const bitsPart = linkedTab.telemetry.nativeBitDepth
-        ? ` (${linkedTab.telemetry.nativeBitDepth}-bit)`
-        : "";
+      const bitLbl = formatBitDepthLabel(declBits, effBits, isZeroPadded);
+      const bitsPart = bitLbl ? ` (${bitLbl})` : "";
       this.bitrateRefEl.innerHTML = `Layer 1: <strong>${esc(layer1Codec.toUpperCase())}${ratePart}${bitsPart}</strong>`;
     } else if (linkedTab) {
       this.bitrateRefEl.innerHTML = `Layer 1: <strong>Unmeasured</strong>`;
@@ -1908,8 +1987,15 @@ class SpectralProbe {
     const drPart = this.crestDb != null ? `DR ${this.crestDb.toFixed(1)} dB` : "DR —";
     const lufsVal = this.integratedLufs ?? this.momentaryLufs;
     const lufsPart = lufsVal != null ? ` | ${lufsVal.toFixed(1)} LUFS` : "";
-    const tpPart =
-      this.truePeakDbtp > -90 ? ` | TP ${this.truePeakDbtp.toFixed(1)} dBTP` : "";
+    const lraPart = this.lraLu != null ? ` | LRA ${this.lraLu.toFixed(1)} LU` : "";
+    const plrPart = this.plrDb != null ? ` | PLR ${this.plrDb.toFixed(1)} dB` : "";
+    const tpVal = this.maxTruePeakDbtp > -90 ? this.maxTruePeakDbtp : this.truePeakDbtp;
+    const tpPart = tpVal > -90 ? ` | TP ${tpVal.toFixed(1)} dBTP` : "";
+    const bitPart = isZeroPadded && effBits
+      ? ` | ⚠ Zero-Pad ${effBits}→${declBits}-bit`
+      : effBits > 0 && declBits > 0
+      ? ` | ${effBits}/${declBits}-bit`
+      : "";
 
     const layer1Lossy =
       isKnownLossyCodec(layer1Codec) ||
@@ -1919,7 +2005,9 @@ class SpectralProbe {
     const spectralLossless =
       this.cutoffHz >= 21300 || (this.cutoffHz >= 20800 && !this.isBrickwall);
 
-    if (!layer1Lossy && spectralLossless) {
+    if (isZeroPadded) {
+      box.className = "verdict warn";
+    } else if (!layer1Lossy && spectralLossless) {
       box.className = "verdict good";
     } else if (this.cutoffHz >= 19000) {
       if (layer1Lossless && this.cutoffHz < 20500) {
@@ -1932,7 +2020,7 @@ class SpectralProbe {
     } else {
       box.className = "verdict fake";
     }
-    box.textContent = `~${khz} kHz | ${drPart}${lufsPart}${tpPart}`;
+    box.textContent = `~${khz} kHz | ${drPart}${lufsPart}${lraPart}${plrPart}${tpPart}${bitPart}`;
   }
 
   destroy() {
@@ -1957,6 +2045,7 @@ class SpectralProbe {
     this.analyserR = null;
     this.kAnalyserL = null;
     this.kAnalyserR = null;
+    this.droppedArrayBuffer = null;
     if (this.el && this.el.parentNode) {
       this.el.remove();
     }
@@ -2259,6 +2348,61 @@ async function runFullTrackScanForTab(tabId, btnEl, requestedFftSize = DEFAULT_F
   }
 }
 
+async function rescanDroppedProbe(probe, fftSize) {
+  if (!probe || !probe.droppedArrayBuffer) return;
+  probe.verdictEl.className = "verdict";
+  probe.verdictEl.textContent = `Rescanning "${probe.rawLabel}" at FFT ${fftSize}-pt...`;
+  try {
+    const resp = await AA.analyzeAudioArrayBuffer(probe.droppedArrayBuffer, {
+      fileName: probe.rawLabel,
+      fftSize,
+    });
+    if (!resp?.ok) throw new Error(resp?.error || "Offline rescan failed");
+    probe.applyFullScanData(resp);
+  } catch (err) {
+    probe.verdictEl.className = "verdict fake";
+    probe.verdictEl.textContent = `Rescan failed: ${err?.message || err}`;
+  }
+}
+
+async function analyzeDroppedFiles(fileList) {
+  const files = Array.from(fileList || []).filter((f) => f && f.size > 0);
+  if (!files.length) return;
+
+  for (const file of files) {
+    const seq = nextProbeSeq++;
+    const probeId = `drop_${seq}`;
+    try {
+      const arrayBuffer = await file.arrayBuffer();
+      const resp = await AA.analyzeAudioArrayBuffer(arrayBuffer, {
+        fileName: file.name,
+        fftSize: DEFAULT_FFT_SIZE,
+      });
+      if (!resp?.ok) throw new Error(resp?.error || "Failed to decode audio file");
+
+      const cleanTitle = file.name.replace(/\.[^.]+$/, "");
+      const probe = new SpectralProbe({
+        id: probeId,
+        seq,
+        isFullScan: true,
+        isDroppedFile: true,
+        droppedArrayBuffer: arrayBuffer,
+        rawLabel: cleanTitle,
+        fftSize: resp.fftSize || DEFAULT_FFT_SIZE,
+        sampleRate: resp.sampleRate || 48000,
+        fullScanData: resp,
+      });
+
+      probes.set(probeId, probe);
+      document.getElementById("probesStack").prepend(probe.el);
+      updateProbesLayoutState();
+      probe.el.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    } catch (err) {
+      alert(`Could not analyze "${file.name}": ${err?.message || err}`);
+    }
+  }
+}
+
 function syncAllProbesWithTabs() {
   for (const probe of probes.values()) {
     probe.syncTabLinkOptions();
@@ -2451,9 +2595,15 @@ function renderTabs(tabs) {
         : "";
     const nativeSpec =
       t && (t.nativeBitDepth || t.nativeSampleRate)
-        ? `<span class="pill pill-native" title="${esc(t.nativeMd5 ? `MD5: ${t.nativeMd5}` : "Native File Header")}">${esc(
+        ? `<span class="pill ${t.isZeroPadded ? "pill-padded" : "pill-native"}" title="${esc(
+            (t.isZeroPadded
+              ? `Zero-Padded: ${t.effectiveBitDepth}-bit audio in ${t.nativeBitDepth}-bit container`
+              : t.effectiveBitDepth
+              ? `Verified True ${t.effectiveBitDepth}-bit PCM`
+              : "Native File Header") + (t.nativeMd5 ? ` | MD5: ${t.nativeMd5}` : "")
+          )}">${esc(
             [
-              t.nativeBitDepth ? `${t.nativeBitDepth}-bit` : "",
+              formatBitDepthLabel(t.nativeBitDepth, t.effectiveBitDepth, t.isZeroPadded),
               t.nativeSampleRate ? `${(t.nativeSampleRate / 1000).toFixed(1)} kHz` : "",
             ]
               .filter(Boolean)
@@ -2578,9 +2728,67 @@ chrome.runtime.onMessage.addListener((message) => {
       updateProbesLayoutState();
       startUnifiedLoops();
       renderTabs(cachedTabs);
+
+      // Hydrate exact 18s waterfall history from offscreen ring buffer immediately
+      chrome.runtime.sendMessage(
+        { target: "background", type: "GET_FFT_STATE" },
+        (state) => {
+          if (chrome.runtime.lastError) return;
+          if (state?.capturing && Array.isArray(state.wfHistory) && state.wfHistory.length) {
+            const p = probes.get("remote_popup");
+            if (p) p.hydrateWaterfall(state.wfHistory);
+          }
+        }
+      );
     }
 
     remoteProbe.ingestRemoteFrame(payload);
+  }
+});
+
+// Local File Picker & Direct Drag & Drop support on Dashboard
+const localFileInput = document.getElementById("localFileInput");
+const dropOverlay = document.getElementById("dropOverlay");
+
+document.getElementById("btnOpenLocalFile").addEventListener("click", () => {
+  localFileInput.value = "";
+  localFileInput.click();
+});
+document.getElementById("btnOpenFileInline").addEventListener("click", () => {
+  localFileInput.value = "";
+  localFileInput.click();
+});
+localFileInput.addEventListener("change", (e) => {
+  if (e.target.files?.length) {
+    analyzeDroppedFiles(e.target.files);
+  }
+});
+
+window.addEventListener("dragenter", (e) => {
+  if (!e.dataTransfer?.types?.includes("Files")) return;
+  e.preventDefault();
+  dragDepth += 1;
+  dropOverlay.classList.remove("hidden");
+});
+
+window.addEventListener("dragover", (e) => {
+  if (!e.dataTransfer?.types?.includes("Files")) return;
+  e.preventDefault();
+  e.dataTransfer.dropEffect = "copy";
+});
+
+window.addEventListener("dragleave", (e) => {
+  if (!e.dataTransfer?.types?.includes("Files")) return;
+  dragDepth = Math.max(0, dragDepth - 1);
+  if (dragDepth === 0) dropOverlay.classList.add("hidden");
+});
+
+window.addEventListener("drop", (e) => {
+  e.preventDefault();
+  dragDepth = 0;
+  dropOverlay.classList.add("hidden");
+  if (e.dataTransfer?.files?.length) {
+    analyzeDroppedFiles(e.dataTransfer.files);
   }
 });
 

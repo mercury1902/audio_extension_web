@@ -8,6 +8,8 @@ let lastResetSeq = null;
 let spectrumScale = "lin"; // "lin" | "log"
 let fullScanResult = null;
 let isScanningFull = false;
+let droppedFileState = null; // { fileName, arrayBuffer }
+let dragDepth = 0;
 
 const canvas = document.getElementById("fftCanvas");
 const ctx = canvas.getContext("2d");
@@ -60,7 +62,7 @@ const LOG_31_LABELS = [
 // Waterfall Spectrogram offscreen buffer + perceptual contrast curve (foobar2000-style density)
 const WF_WIDTH = 420;
 const WF_HEIGHT = 152;
-const WF_COLS_PER_SEC = 32;
+const WF_COLS_PER_SEC = 30; // Exact 14.0s window matching offscreen 30 cols/sec ring buffer
 const WF_MAX_DB = -24;
 const WF_GAMMA = 0.72;
 
@@ -382,17 +384,52 @@ function resetAnimBuffers() {
   hasPhaseData = false;
 }
 
+function formatBitDepthLabel(declared, effective, isZeroPadded) {
+  if (!declared) return "";
+  if (isZeroPadded && effective > 0) return `${effective}→${declared} PAD`;
+  if (effective > 0 && effective === declared) return `${effective}/${declared}-bit`;
+  return `${declared}-bit`;
+}
+
+function updateEbuStrip(src, isFull = false) {
+  const intEl = document.getElementById("ebuIntVal");
+  const stLbl = document.getElementById("ebuStLbl");
+  const stEl = document.getElementById("ebuStVal");
+  const lraEl = document.getElementById("ebuLraVal");
+  const plrEl = document.getElementById("ebuPlrVal");
+
+  stLbl.textContent = isFull ? "MaxS" : "S";
+  if (!src) {
+    intEl.textContent = "—";
+    stEl.textContent = "—";
+    lraEl.textContent = "—";
+    plrEl.textContent = "—";
+    return;
+  }
+
+  intEl.textContent = src.integratedLufs != null ? `${src.integratedLufs.toFixed(1)}` : "—";
+  const stVal = isFull ? (src.maxShortTermLufs ?? src.shortTermLufs) : src.shortTermLufs;
+  stEl.textContent = stVal != null ? `${stVal.toFixed(1)}` : "—";
+  lraEl.textContent = src.lraLu != null ? `${src.lraLu.toFixed(1)} LU` : "—";
+  plrEl.textContent = src.plrDb != null ? `${src.plrDb.toFixed(1)} dB` : "—";
+}
+
 function updateStatusBar() {
   const summaryEl = document.getElementById("statusSummary");
   if (!latestLayer1 && !isCapturingCurrentTab && !fullScanResult) {
-    summaryEl.textContent = "IDLE | Waiting for audio stream...";
+    summaryEl.textContent = "IDLE | Waiting for stream or dropped file...";
     return;
   }
   const parts = [];
   if (latestLayer1) {
     parts.push(latestLayer1.codec.toUpperCase());
     parts.push(latestLayer1.avgKbps > 0 ? `${latestLayer1.avgKbps} kbps` : "LIVE");
-    if (latestLayer1.nativeBitDepth) parts.push(`${latestLayer1.nativeBitDepth}-bit`);
+    const bitLbl = formatBitDepthLabel(
+      latestLayer1.nativeBitDepth,
+      latestLayer1.effectiveBitDepth,
+      latestLayer1.isZeroPadded
+    );
+    if (bitLbl) parts.push(bitLbl);
     if (latestLayer1.nativeSampleRate) {
       parts.push(`${(latestLayer1.nativeSampleRate / 1000).toFixed(1)} kHz`);
     } else if (latestSampleRate) {
@@ -406,8 +443,9 @@ function updateStatusBar() {
   const activeSource = fullScanResult || (isCapturingCurrentTab ? targetFft : null);
   if (activeSource?.integratedLufs != null) {
     parts.push(`${activeSource.integratedLufs.toFixed(1)} LUFS`);
-  } else if (activeSource?.crestDb != null) {
-    parts.push(`DR ${activeSource.crestDb.toFixed(1)} dB`);
+  }
+  if (activeSource?.lraLu != null) {
+    parts.push(`LRA ${activeSource.lraLu.toFixed(1)} LU`);
   }
 
   if (fullScanResult) {
@@ -514,14 +552,23 @@ function renderLayer1(data) {
   modePill.classList.remove("hidden");
 
   if (data.nativeBitDepth || data.nativeSampleRate) {
-    const bits = data.nativeBitDepth ? `${data.nativeBitDepth}-bit` : "";
+    const bits = formatBitDepthLabel(
+      data.nativeBitDepth,
+      data.effectiveBitDepth,
+      data.isZeroPadded
+    );
     const sr = data.nativeSampleRate ? `${(data.nativeSampleRate / 1000).toFixed(1)} kHz` : "";
     nativeSpecPill.textContent = [bits, sr].filter(Boolean).join(" / ");
-    nativeSpecPill.title = data.nativeMd5
-      ? `Native Header | MD5: ${data.nativeMd5}`
+    nativeSpecPill.classList.toggle("is-padded", Boolean(data.isZeroPadded));
+    const padNote = data.isZeroPadded
+      ? `Zero-Padded: ${data.effectiveBitDepth}-bit audio stored in ${data.nativeBitDepth}-bit container`
+      : data.effectiveBitDepth
+      ? `Verified True ${data.effectiveBitDepth}-bit PCM`
       : "Native File Header Metadata";
+    nativeSpecPill.title = data.nativeMd5 ? `${padNote} | MD5: ${data.nativeMd5}` : padNote;
     nativeSpecPill.classList.remove("hidden");
   } else {
+    nativeSpecPill.classList.remove("is-padded");
     nativeSpecPill.classList.add("hidden");
   }
 
@@ -578,16 +625,25 @@ function evaluateVerdict(fft) {
   }
 
   const khz = fft.cutoffHz ? (fft.cutoffHz / 1000).toFixed(1) : "—";
-  const drPart = fft.crestDb != null ? `DR ${fft.crestDb.toFixed(1)} dB` : "DR —";
+  const drPart = fft.crestDb != null ? `DR ${fft.crestDb.toFixed(1)}` : "DR —";
   const lufsVal = fft.integratedLufs ?? fft.momentaryLufs;
   const lufsPart = lufsVal != null ? ` | ${lufsVal.toFixed(1)} LUFS` : "";
-  const tpPart =
-    fft.truePeakDbtp != null && fft.truePeakDbtp > -90
-      ? ` | TP ${fft.truePeakDbtp.toFixed(1)} dBTP`
-      : "";
+  const lraPart = fft.lraLu != null ? ` | LRA ${fft.lraLu.toFixed(1)}` : "";
+  const plrPart = fft.plrDb != null ? ` | PLR ${fft.plrDb.toFixed(1)}` : "";
+  const tpVal = fft.maxTruePeakDbtp > -90 ? fft.maxTruePeakDbtp : fft.truePeakDbtp;
+  const tpPart = tpVal != null && tpVal > -90 ? ` | TP ${tpVal.toFixed(1)}` : "";
 
-  const layer1Codec = latestLayer1?.codec || "";
-  const reportedKbps = latestLayer1?.avgKbps || 0;
+  const isZeroPadded = Boolean(fft.isZeroPadded || latestLayer1?.isZeroPadded);
+  const effBits = fft.effectiveBitDepth || latestLayer1?.effectiveBitDepth || 0;
+  const declBits = fft.nativeBitDepth || latestLayer1?.nativeBitDepth || 0;
+  const bitPart = isZeroPadded && effBits
+    ? ` | ⚠ Zero-Pad ${effBits}→${declBits}-bit`
+    : effBits > 0 && declBits > 0
+    ? ` | ${effBits}/${declBits}-bit`
+    : "";
+
+  const layer1Codec = fft.codec || latestLayer1?.codec || "";
+  const reportedKbps = fft.avgKbps || latestLayer1?.avgKbps || 0;
 
   const layer1Lossy =
     isKnownLossyCodec(layer1Codec) ||
@@ -597,7 +653,9 @@ function evaluateVerdict(fft) {
   const spectralLossless =
     fft.cutoffHz >= 21300 || (fft.cutoffHz >= 20800 && !fft.isBrickwall);
 
-  if (!layer1Lossy && spectralLossless) {
+  if (isZeroPadded) {
+    verdictBox.className = "verdict warn";
+  } else if (!layer1Lossy && spectralLossless) {
     verdictBox.className = "verdict good";
   } else if (fft.cutoffHz >= 19000) {
     if (layer1Lossless && fft.cutoffHz < 20500) {
@@ -610,7 +668,7 @@ function evaluateVerdict(fft) {
   } else {
     verdictBox.className = "verdict fake";
   }
-  verdictBox.textContent = `~${khz} kHz | ${drPart}${lufsPart}${tpPart}`;
+  verdictBox.textContent = `~${khz} kHz | ${drPart}${lufsPart}${lraPart}${plrPart}${tpPart}${bitPart}`;
 }
 
 function drawSpectrumFrame(nyquist, liveBins, maxBins, caps, cutoffHz) {
@@ -844,13 +902,12 @@ function drawStereoPhaseMeter(m) {
     meterCtx.fillRect(Math.round(phX) - 1, phY + 1, 2, phH - 2);
   }
 
-  // Right-side 2-line broadcast readout (True Peak, DR, LUFS, Phase)
+  // Right-side 2-line broadcast readout (True Peak, DR, Momentary LUFS, Phase)
   const tpStr = m.truePeak > -90 ? `${m.truePeak.toFixed(1)}` : "-∞";
   const drStr = m.crestDb != null ? `${m.crestDb.toFixed(1)}` : "—";
-  const hasInt = m.integratedLufs != null;
-  const lufsVal = hasInt ? m.integratedLufs : m.momentaryLufs;
-  const lufsTag = hasInt ? "I" : "M";
-  const lufsStr = lufsVal != null ? `${lufsTag} ${lufsVal.toFixed(1)} LUFS` : "LUFS —";
+  const momVal = m.momentaryLufs ?? m.integratedLufs;
+  const momTag = m.isFull ? "MaxM" : "M";
+  const momStr = momVal != null ? `${momTag} ${momVal.toFixed(1)} LUFS` : "M —";
   const phStr = m.hasPhase ? `${m.phase >= 0 ? "+" : ""}${m.phase.toFixed(2)}` : "—";
 
   meterCtx.font = "9.5px Segoe UI, Tahoma, sans-serif";
@@ -859,7 +916,7 @@ function drawStereoPhaseMeter(m) {
   meterCtx.fillStyle = m.truePeak > -0.2 ? "#f29696" : "#b8b8b8";
   meterCtx.fillText(`TP ${tpStr} dBTP | DR ${drStr} dB`, w - 5, 11);
   meterCtx.fillStyle = "#96c7f2";
-  meterCtx.fillText(`${lufsStr} | Φ ${phStr}`, w - 5, 27);
+  meterCtx.fillText(`${momStr} | Φ ${phStr}`, w - 5, 27);
 }
 
 function getWaterfallLayout(w, h) {
@@ -1126,7 +1183,9 @@ function renderFullScanSnapshot() {
     hasPhase: r.phaseCorr != null,
     momentaryLufs: r.momentaryLufs ?? null,
     integratedLufs: r.integratedLufs ?? null,
+    isFull: true,
   });
+  updateEbuStrip(r, true);
   drawWaterfallFrame(nyquist, r.cutoffHz);
 }
 
@@ -1288,6 +1347,7 @@ function drawIdleState() {
     integratedLufs: null,
   });
   drawWaterfallFrame(24000, null);
+  updateEbuStrip(null, false);
 }
 
 function ingestFftFrame(fft, isInitialState = false) {
@@ -1351,6 +1411,7 @@ function ingestFftFrame(fft, isInitialState = false) {
       : "Measuring...";
     document.getElementById("sampleTimeVal").textContent = `${(fft.activeSeconds || 0).toFixed(1)}s`;
     document.getElementById("srVal").textContent = `${(latestSampleRate / 1000).toFixed(1)} kHz`;
+    updateEbuStrip(fft, false);
     evaluateVerdict(fft);
     updateStatusBar();
   }
@@ -1393,7 +1454,92 @@ wfViewCanvas.addEventListener("mouseleave", () => {
   }
 });
 
+function applyFullScanResultToPopup(resp, isDroppedFile = false) {
+  fullScanResult = resp;
+  wfFftSize = resp.fftSize || wfFftSize;
+  latestSampleRate = resp.sampleRate || 48000;
+
+  if (isDroppedFile) {
+    const cleanName = (resp.fileName || "Local Audio").replace(/\.[^.]+$/, "");
+    renderLayer1({
+      streamMode: "DROP",
+      streamId: resp.fileName || "drop",
+      codec: resp.codec || "Audio",
+      mimeType: `local/${(resp.codec || "audio").toLowerCase()}`,
+      instantKbps: resp.avgKbps || 0,
+      avgKbps: resp.avgKbps || 0,
+      peakKbps: resp.avgKbps || 0,
+      chunkCount: 1,
+      lastChunkBytes: resp.fileBytes || 0,
+      lastDeltaSec: resp.duration || 0,
+      history: resp.avgKbps > 0 ? [resp.avgKbps] : [],
+      trackTitle: cleanName,
+      trackArtist: resp.nativeChannels ? `${resp.nativeChannels}ch local file` : "",
+      nativeSampleRate: resp.nativeSampleRate || resp.sampleRate || 0,
+      nativeBitDepth: resp.nativeBitDepth || 0,
+      effectiveBitDepth: resp.effectiveBitDepth || 0,
+      isZeroPadded: Boolean(resp.isZeroPadded),
+      nativeChannels: resp.nativeChannels || 0,
+      nativeMd5: resp.nativeMd5 || "",
+    });
+  } else if (latestLayer1 && resp.effectiveBitDepth > 0) {
+    renderLayer1({
+      ...latestLayer1,
+      nativeBitDepth: resp.nativeBitDepth || latestLayer1.nativeBitDepth || 0,
+      effectiveBitDepth: resp.effectiveBitDepth,
+      isZeroPadded: Boolean(resp.isZeroPadded),
+    });
+  }
+
+  document.getElementById("wfPaneTitle").textContent =
+    `Full-Track (0:00 → ${formatDuration(resp.duration)})`;
+  document.getElementById("cutoffVal").textContent = resp.cutoffHz
+    ? `~${(resp.cutoffHz / 1000).toFixed(1)} kHz`
+    : "—";
+  document.getElementById("sampleTimeVal").textContent =
+    `${formatDuration(resp.duration)} (${resp.scanMs}ms)`;
+  document.getElementById("srVal").textContent = `${(resp.sampleRate / 1000).toFixed(1)} kHz`;
+
+  loadFullScanWaterfall(resp.wfCols);
+  renderFullScanSnapshot();
+  evaluateVerdict(resp);
+  updateStatusBar();
+}
+
+async function runDroppedFileScan(fileName, arrayBuffer) {
+  if (!arrayBuffer || isScanningFull) return;
+  const verdictBox = document.getElementById("verdictBox");
+  isScanningFull = true;
+  verdictBox.className = "verdict";
+  verdictBox.textContent = `Analyzing "${fileName}" (FFT ${wfFftSize}-pt + EBU R128 + Bit-Depth)...`;
+
+  try {
+    if (isCapturingCurrentTab) {
+      await chrome.runtime.sendMessage({ target: "background", type: "STOP_FFT" });
+      updateButtons(false);
+      stopRenderLoop();
+    }
+
+    const resp = await globalThis.AudioAnalyzer.analyzeAudioArrayBuffer(arrayBuffer, {
+      fileName,
+      fftSize: wfFftSize,
+    });
+    if (!resp?.ok) throw new Error(resp?.error || "Offline analysis failed");
+    applyFullScanResultToPopup(resp, true);
+  } catch (err) {
+    verdictBox.className = "verdict fake";
+    verdictBox.textContent = `Failed to analyze file: ${err?.message || err}`;
+  } finally {
+    isScanningFull = false;
+  }
+}
+
 async function runFullTrackScan() {
+  if (droppedFileState && !getLocalFileUrl()) {
+    await runDroppedFileScan(droppedFileState.fileName, droppedFileState.arrayBuffer);
+    return;
+  }
+
   const fileUrl = getLocalFileUrl();
   if (!fileUrl || isScanningFull) return;
 
@@ -1403,7 +1549,7 @@ async function runFullTrackScan() {
   btn.disabled = true;
   btn.textContent = "Scanning...";
   verdictBox.className = "verdict";
-  verdictBox.textContent = `Decoding full track offline (FFT ${wfFftSize}-pt + BS.1770-4 LUFS)...`;
+  verdictBox.textContent = `Decoding full track offline (FFT ${wfFftSize}-pt + EBU R128)...`;
 
   try {
     if (isCapturingCurrentTab) {
@@ -1425,22 +1571,8 @@ async function runFullTrackScan() {
       throw new Error(resp?.error || "Offline scan failed");
     }
 
-    fullScanResult = resp;
-    wfFftSize = resp.fftSize || wfFftSize;
-    latestSampleRate = resp.sampleRate || 48000;
-    document.getElementById("wfPaneTitle").textContent =
-      `Full-Track (0:00 → ${formatDuration(resp.duration)})`;
-    document.getElementById("cutoffVal").textContent = resp.cutoffHz
-      ? `~${(resp.cutoffHz / 1000).toFixed(1)} kHz`
-      : "—";
-    document.getElementById("sampleTimeVal").textContent =
-      `${formatDuration(resp.duration)} (${resp.scanMs}ms)`;
-    document.getElementById("srVal").textContent = `${(resp.sampleRate / 1000).toFixed(1)} kHz`;
-
-    loadFullScanWaterfall(resp.wfCols);
-    renderFullScanSnapshot();
-    evaluateVerdict(resp);
-    updateStatusBar();
+    droppedFileState = null;
+    applyFullScanResultToPopup(resp, false);
   } catch (err) {
     verdictBox.className = "verdict fake";
     verdictBox.textContent = `Full scan failed: ${err?.message || err}`;
@@ -1454,7 +1586,11 @@ async function runFullTrackScan() {
 document.getElementById("wfFftSelect").addEventListener("change", (e) => {
   wfFftSize = Number(e.target.value) || 4096;
   if (fullScanResult) {
-    runFullTrackScan();
+    if (droppedFileState) {
+      runDroppedFileScan(droppedFileState.fileName, droppedFileState.arrayBuffer);
+    } else {
+      runFullTrackScan();
+    }
     return;
   }
   if (isCapturingCurrentTab) {
@@ -1509,6 +1645,7 @@ document.getElementById("btnToggleFft").addEventListener("click", async () => {
 
   // Exit full-scan mode and start real-time capture
   fullScanResult = null;
+  droppedFileState = null;
   document.getElementById("wfPaneTitle").textContent = "Spectrogram (Spek)";
 
   try {
@@ -1581,5 +1718,45 @@ async function init() {
     }
   });
 }
+
+// Direct Drag & Drop local audio file support on Popup
+const dropOverlay = document.getElementById("dropOverlay");
+
+window.addEventListener("dragenter", (e) => {
+  if (!e.dataTransfer?.types?.includes("Files")) return;
+  e.preventDefault();
+  dragDepth += 1;
+  dropOverlay.classList.remove("hidden");
+});
+
+window.addEventListener("dragover", (e) => {
+  if (!e.dataTransfer?.types?.includes("Files")) return;
+  e.preventDefault();
+  e.dataTransfer.dropEffect = "copy";
+});
+
+window.addEventListener("dragleave", (e) => {
+  if (!e.dataTransfer?.types?.includes("Files")) return;
+  dragDepth = Math.max(0, dragDepth - 1);
+  if (dragDepth === 0) dropOverlay.classList.add("hidden");
+});
+
+window.addEventListener("drop", async (e) => {
+  e.preventDefault();
+  dragDepth = 0;
+  dropOverlay.classList.add("hidden");
+  const files = Array.from(e.dataTransfer?.files || []);
+  if (!files.length) return;
+  const file = files[0];
+  try {
+    const buf = await file.arrayBuffer();
+    droppedFileState = { fileName: file.name, arrayBuffer: buf };
+    await runDroppedFileScan(file.name, buf);
+  } catch (err) {
+    const verdictBox = document.getElementById("verdictBox");
+    verdictBox.className = "verdict fake";
+    verdictBox.textContent = `Could not read dropped file: ${err?.message || err}`;
+  }
+});
 
 init();
