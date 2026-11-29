@@ -1,4 +1,5 @@
 let activeFftTabId = null;
+const activeUiPorts = new Set();
 
 // Cache HTTP headers & HLS manifest metadata per tab for Non-MSE audio streams
 // tabId -> Map<urlKey, { contentType, totalBytes, icyBr, codecOverride, firstSeenAt }>
@@ -1153,6 +1154,27 @@ async function ensureOffscreenDocument() {
     justification: "Real-time FFT, LUFS, stereo phase, and offline full-track spectral analysis.",
   });
 }
+
+async function syncOffscreenUiActive() {
+  if (!(await hasOffscreenDocument())) return;
+  chrome.runtime
+    .sendMessage({
+      target: "offscreen",
+      type: "OFFSCREEN_SET_UI_ACTIVE",
+      active: activeUiPorts.size > 0,
+    })
+    .catch(() => {});
+}
+
+chrome.runtime.onConnect.addListener((port) => {
+  if (port.name !== "abp_ui_stream") return;
+  activeUiPorts.add(port);
+  syncOffscreenUiActive();
+  port.onDisconnect.addListener(() => {
+    activeUiPorts.delete(port);
+    syncOffscreenUiActive();
+  });
+});
 
 async function stopOffscreenCapture() {
   activeFftTabId = null;

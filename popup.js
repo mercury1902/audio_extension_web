@@ -14,11 +14,11 @@ let droppedFile = null; // Lightweight File reference (no permanent ArrayBuffer 
 let dragDepth = 0;
 
 const canvas = document.getElementById("fftCanvas");
-const ctx = canvas.getContext("2d");
+const ctx = canvas.getContext("2d", { alpha: false });
 const meterCanvas = document.getElementById("meterCanvas");
-const meterCtx = meterCanvas.getContext("2d");
+const meterCtx = meterCanvas.getContext("2d", { alpha: false });
 const wfViewCanvas = document.getElementById("wfCanvas");
-const wfViewCtx = wfViewCanvas.getContext("2d");
+const wfViewCtx = wfViewCanvas.getContext("2d", { alpha: false });
 
 const bitrateChart = new SmoothBitrateChart(document.getElementById("bitrateCanvas"), {
   defaultWidth: 436,
@@ -71,12 +71,13 @@ const WF_GAMMA = 0.72;
 const wfCanvas = document.createElement("canvas");
 wfCanvas.width = WF_WIDTH;
 wfCanvas.height = WF_HEIGHT;
-const wfCtx = wfCanvas.getContext("2d");
+const wfCtx = wfCanvas.getContext("2d", { alpha: false });
 const wfColImg = wfCtx.createImageData(1, WF_HEIGHT);
 const wfFullImg = wfCtx.createImageData(WF_WIDTH, WF_HEIGHT);
 const wfDbBuffer = new Float32Array(WF_WIDTH * WF_HEIGHT).fill(-140);
 const wfColRaw = new Float32Array(WF_HEIGHT);
 
+let wfWriteCol = 0; // Circular ring-buffer head (avoids GPU drawImage self-copy + copyWithin)
 let wfPendingBins = null;
 let wfAccumSec = 0;
 let wfHasData = false;
@@ -84,6 +85,32 @@ let wfFftSize = 4096;
 let wfPaletteName = "inferno";
 let wfMinDb = -105;
 let wfHover = { active: false, normX: 0, normY: 0 };
+
+// Cached canvas sizes & gradients to keep 260Hz RAF loop zero-allocation / zero-reflow
+const canvasMetrics = new WeakMap();
+const canvasResizeObserver =
+  typeof ResizeObserver !== "undefined"
+    ? new ResizeObserver((entries) => {
+        for (const entry of entries) {
+          const el = entry.target;
+          const w = Math.round(entry.contentRect.width);
+          const h = Math.round(entry.contentRect.height);
+          if (w > 0 && h > 0) {
+            canvasMetrics.set(el, { w, h, dpr: 0 });
+          }
+        }
+      })
+    : null;
+if (canvasResizeObserver) {
+  canvasResizeObserver.observe(canvas);
+  canvasResizeObserver.observe(meterCanvas);
+  canvasResizeObserver.observe(wfViewCanvas);
+}
+
+let cachedBarGrad = null;
+let cachedBarGradH = -1;
+let cachedLegendGrad = null;
+let cachedLegendKey = "";
 
 function formatDuration(sec) {
   const s = Math.max(0, Math.round(sec || 0));
@@ -224,20 +251,31 @@ function mapDbToLutIndex(db, floorDb) {
 
 function syncCanvasDpr(canvasEl, context, fallbackW, fallbackH) {
   const dpr = window.devicePixelRatio || 1;
-  const cssW = canvasEl.clientWidth || fallbackW;
-  const cssH = canvasEl.clientHeight || fallbackH;
-  const targetW = Math.round(cssW * dpr);
-  const targetH = Math.round(cssH * dpr);
-  if (canvasEl.width !== targetW || canvasEl.height !== targetH) {
-    canvasEl.width = targetW;
-    canvasEl.height = targetH;
+  let meta = canvasMetrics.get(canvasEl);
+  if (!meta) {
+    const cssW = canvasEl.clientWidth || fallbackW;
+    const cssH = canvasEl.clientHeight || fallbackH;
+    meta = { w: cssW, h: cssH, dpr: 0 };
+    if (canvasEl.clientWidth > 0 && canvasEl.clientHeight > 0) {
+      canvasMetrics.set(canvasEl, meta);
+    }
   }
-  context.setTransform(dpr, 0, 0, dpr, 0, 0);
-  return { w: cssW, h: cssH };
+  const targetW = Math.round(meta.w * dpr);
+  const targetH = Math.round(meta.h * dpr);
+  if (canvasEl.width !== targetW || canvasEl.height !== targetH || meta.dpr !== dpr) {
+    if (canvasEl.width !== targetW || canvasEl.height !== targetH) {
+      canvasEl.width = targetW;
+      canvasEl.height = targetH;
+    }
+    context.setTransform(dpr, 0, 0, dpr, 0, 0);
+    meta.dpr = dpr;
+  }
+  return { w: meta.w, h: meta.h };
 }
 
 function clearWaterfall() {
   wfDbBuffer.fill(-140);
+  wfWriteCol = 0;
   wfPendingBins = null;
   wfCtx.fillStyle = "#181818";
   wfCtx.fillRect(0, 0, WF_WIDTH, WF_HEIGHT);
@@ -299,8 +337,8 @@ function pushWaterfallColumn(freqArr, isQuantizedByte = false) {
     wfColRaw[y] = maxDb;
   }
 
-  wfDbBuffer.copyWithin(0, WF_HEIGHT);
-  const newestColOffset = (WF_WIDTH - 1) * WF_HEIGHT;
+  const writeCol = wfWriteCol;
+  const newestColOffset = writeCol * WF_HEIGHT;
 
   for (let y = 0; y < WF_HEIGHT; y++) {
     let db = wfColRaw[y];
@@ -317,13 +355,14 @@ function pushWaterfallColumn(freqArr, isQuantizedByte = false) {
     data[p + 3] = 255;
   }
 
-  wfCtx.drawImage(wfCanvas, -1, 0);
-  wfCtx.putImageData(wfColImg, WF_WIDTH - 1, 0);
+  wfCtx.putImageData(wfColImg, writeCol, 0);
+  wfWriteCol = (writeCol + 1) % WF_WIDTH;
   wfHasData = true;
 }
 
 function loadFullScanWaterfall(wfCols) {
   wfDbBuffer.fill(-140);
+  wfWriteCol = 0;
   if (!Array.isArray(wfCols) || !wfCols.length) {
     clearWaterfall();
     return;
@@ -735,12 +774,15 @@ function drawSpectrumFrame(nyquist, liveBins, maxBins, caps, cutoffHz) {
     const slotW = plotW / count;
     const gap = isLog ? 1.5 : 1;
 
-    const barGrad = ctx.createLinearGradient(0, 0, 0, plotH);
-    barGrad.addColorStop(0, "#a8bccf");
-    barGrad.addColorStop(0.6, "#889db2");
-    barGrad.addColorStop(1, "#6b7e91");
+    if (!cachedBarGrad || cachedBarGradH !== plotH) {
+      cachedBarGrad = ctx.createLinearGradient(0, 0, 0, plotH);
+      cachedBarGrad.addColorStop(0, "#a8bccf");
+      cachedBarGrad.addColorStop(0.6, "#889db2");
+      cachedBarGrad.addColorStop(1, "#6b7e91");
+      cachedBarGradH = plotH;
+    }
 
-    ctx.fillStyle = barGrad;
+    ctx.fillStyle = cachedBarGrad;
     for (let i = 0; i < count; i++) {
       const y = dbToY(liveBins[i]);
       const barH = plotH - y;
@@ -953,7 +995,39 @@ function drawWaterfallFrame(nyquist, cutoffHz) {
 
   wfViewCtx.save();
   wfViewCtx.imageSmoothingEnabled = false;
-  wfViewCtx.drawImage(wfCanvas, padLeft, padTop, plotW, plotH);
+  if (wfWriteCol === 0) {
+    wfViewCtx.drawImage(wfCanvas, 0, 0, WF_WIDTH, WF_HEIGHT, padLeft, padTop, plotW, plotH);
+  } else {
+    const leftCols = WF_WIDTH - wfWriteCol;
+    const leftPx = Math.round((leftCols / WF_WIDTH) * plotW);
+    const rightPx = plotW - leftPx;
+    if (leftPx > 0) {
+      wfViewCtx.drawImage(
+        wfCanvas,
+        wfWriteCol,
+        0,
+        leftCols,
+        WF_HEIGHT,
+        padLeft,
+        padTop,
+        leftPx,
+        plotH
+      );
+    }
+    if (rightPx > 0) {
+      wfViewCtx.drawImage(
+        wfCanvas,
+        0,
+        0,
+        wfWriteCol,
+        WF_HEIGHT,
+        padLeft + leftPx,
+        padTop,
+        rightPx,
+        plotH
+      );
+    }
+  }
   wfViewCtx.restore();
 
   wfViewCtx.strokeStyle = "#333333";
@@ -1082,12 +1156,16 @@ function drawWaterfallFrame(nyquist, cutoffHz) {
   const paletteObj = WF_PALETTES[wfPaletteName] || WF_PALETTES.inferno;
   const legendX = padLeft + plotW + 7;
   const legendW = 7;
-  const legendGrad = wfViewCtx.createLinearGradient(0, padTop, 0, padTop + plotH);
-  for (const [stop, color] of paletteObj.legend) {
-    legendGrad.addColorStop(stop, color);
+  const legendKey = `${wfPaletteName}:${padTop}:${plotH}`;
+  if (!cachedLegendGrad || cachedLegendKey !== legendKey) {
+    cachedLegendGrad = wfViewCtx.createLinearGradient(0, padTop, 0, padTop + plotH);
+    for (const [stop, color] of paletteObj.legend) {
+      cachedLegendGrad.addColorStop(stop, color);
+    }
+    cachedLegendKey = legendKey;
   }
 
-  wfViewCtx.fillStyle = legendGrad;
+  wfViewCtx.fillStyle = cachedLegendGrad;
   wfViewCtx.fillRect(legendX, padTop, legendW, plotH);
   wfViewCtx.strokeStyle = "#363636";
   wfViewCtx.strokeRect(legendX + 0.5, padTop + 0.5, legendW - 1, plotH - 1);
@@ -1132,7 +1210,8 @@ function drawWaterfallFrame(nyquist, cutoffHz) {
       timeStr = timeAgo < 0.05 ? "0.0s" : `-${timeAgo.toFixed(1)}s`;
     }
 
-    const col = Math.max(0, Math.min(WF_WIDTH - 1, Math.floor(wfHover.normX * WF_WIDTH)));
+    const visCol = Math.max(0, Math.min(WF_WIDTH - 1, Math.floor(wfHover.normX * WF_WIDTH)));
+    const col = (wfWriteCol + visCol) % WF_WIDTH;
     const row = Math.max(0, Math.min(WF_HEIGHT - 1, Math.floor(wfHover.normY * WF_HEIGHT)));
     const dbVal = wfDbBuffer[col * WF_HEIGHT + row];
     const dbStr = wfHasData && dbVal > -135 ? `${dbVal.toFixed(1)} dB` : "-∞ dB";
@@ -1771,7 +1850,20 @@ chrome.runtime.onMessage.addListener((message) => {
   }
 });
 
+let uiStreamPort = null;
+function connectUiStreamPort() {
+  try {
+    uiStreamPort = chrome.runtime.connect({ name: "abp_ui_stream" });
+    uiStreamPort.onDisconnect.addListener(() => {
+      uiStreamPort = null;
+    });
+  } catch {
+    uiStreamPort = null;
+  }
+}
+
 async function init() {
+  connectUiStreamPort();
   const prefs = await AA.loadPrefs();
   wfFftSize = prefs.fftSize;
   wfPaletteName = prefs.wfPaletteName;

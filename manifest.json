@@ -1,13 +1,14 @@
 {
   "manifest_version": 3,
   "name": "Audio Bitrate Probe",
-  "version": "1.0.3",
-  "description": "Real-time audio bitrate telemetry, EBU R128 loudness, stereo phase, Zero-Pad bit-depth forensics, and Hi-Res FFT/Waterfall analyzer.",
+  "version": "1.0.7",
+  "description": "Real-time & offline audio stream analyzer: MSE/Direct/HLS/Local bitrate, binary codec & metadata parser, zero-pad bit-depth check, EBU R128 loudness (I/S/M/LRA/PLR/dBTP), stereo phase, and multi-tab FFT/Spek waterfall.",
   "permissions": [
     "storage",
-    "tabs",
     "tabCapture",
     "offscreen",
+    "activeTab",
+    "tabs",
     "webRequest"
   ],
   "host_permissions": [
@@ -17,8 +18,8 @@
     "service_worker": "background.js"
   },
   "action": {
-    "default_title": "Audio Bitrate Probe",
-    "default_popup": "popup.html"
+    "default_popup": "popup.html",
+    "default_title": "Audio Bitrate Probe"
   },
   "content_scripts": [
     {
@@ -29,8 +30,8 @@
         "inject_main.js"
       ],
       "run_at": "document_start",
-      "all_frames": true,
-      "world": "MAIN"
+      "world": "MAIN",
+      "all_frames": true
     },
     {
       "matches": [

@@ -1168,12 +1168,12 @@
     }
   }
 
-  function detectCutoffHz(holdArr, sr, fftSz = DEFAULT_FFT_SIZE) {
+  function detectCutoffHz(holdArr, sr, fftSz = DEFAULT_FFT_SIZE, avgArr = null) {
     const binHz = sr / fftSz;
     const nyquist = sr / 2;
 
     // Reference bin width = 48 kHz / 8192-pt (5.86 Hz). Wider FFT bins integrate more
-    // broadband noise power (+3 dB per doubling of binHz), so compensate Hi-Res noise caps.
+    // broadband noise power (+3 dB per doubling of binHz), used for Hi-Res noise caps.
     const binNoiseShiftDb = Math.max(-6, Math.min(12, 10 * Math.log10(binHz / 5.859375)));
 
     const midStart = Math.min(holdArr.length - 1, Math.floor(2000 / binHz));
@@ -1185,42 +1185,110 @@
     const refDb = percentile(midVals, 0.8);
     if (refDb < -72) return { cutoffHz: null, refDb, isBrickwall: false };
 
+    let useAvg = Boolean(avgArr && avgArr.length === holdArr.length);
+    let avgRefDb = -140;
+    if (useAvg) {
+      const avgMidVals = [];
+      for (let i = midStart; i <= midEnd; i++) {
+        avgMidVals.push(avgArr[i]);
+      }
+      avgRefDb = percentile(avgMidVals, 0.8);
+      if (avgRefDb < -110) useAvg = false;
+    }
+
     const isHiRes = nyquist > 30000;
     let threshold;
+    let avgDeadFloor = -102;
+    let deadAvgPeakThreshold = -84;
 
     if (isHiRes) {
-      const nfLow = Math.max(nyquist - 4000, 38000);
-      const nfHigh = nyquist - 200;
+      // Hi-Res (e.g. 96 kHz -> 48 kHz Nyquist): inspect BOTH the near-Nyquist edge AND the
+      // pre-rolloff ultrasonic shelf (38-43.8 kHz) so Windows/Chrome's 44-48 kHz anti-aliasing
+      // filter on Live Capture cannot depress noiseFloorDb and drift Cutoff above Full Scan.
       const nfMin = -108 + binNoiseShiftDb;
-      const nfCap = -86 + binNoiseShiftDb;
-      let noiseFloorDb = -102 + binNoiseShiftDb;
-      if (nfLow < nfHigh) {
-        const nfStart = Math.min(holdArr.length - 1, Math.floor(nfLow / binHz));
-        const nfEnd = Math.min(holdArr.length - 1, Math.max(nfStart, Math.floor(nfHigh / binHz)));
-        const nfVals = [];
-        for (let i = nfStart; i <= nfEnd; i++) nfVals.push(holdArr[i]);
-        if (nfVals.length > 0) {
-          noiseFloorDb = Math.max(nfMin, Math.min(nfCap, percentile(nfVals, 0.35)));
+      const nfCap = -84 + binNoiseShiftDb;
+
+      const edgeLow = Math.max(nyquist - 4000, 38000);
+      const edgeHigh = nyquist - 200;
+      let edgeDb = -102 + binNoiseShiftDb;
+      let avgNf = -112;
+
+      if (edgeLow < edgeHigh) {
+        const eStart = Math.min(holdArr.length - 1, Math.floor(edgeLow / binHz));
+        const eEnd = Math.min(holdArr.length - 1, Math.max(eStart, Math.floor(edgeHigh / binHz)));
+        const eVals = [];
+        for (let i = eStart; i <= eEnd; i++) eVals.push(holdArr[i]);
+        if (eVals.length > 0) {
+          edgeDb = percentile(eVals, 0.35);
+        }
+        if (useAvg) {
+          const avgEVals = [];
+          for (let i = eStart; i <= eEnd; i++) avgEVals.push(avgArr[i]);
+          if (avgEVals.length > 0) avgNf = percentile(avgEVals, 0.15);
         }
       }
+
+      let noiseFloorDb = edgeDb;
+      const shelfLow = Math.max(38000, nyquist - 10000);
+      const shelfHigh = Math.min(nyquist - 4200, Math.max(shelfLow + 2000, nyquist - 4200));
+      if (shelfLow + 1500 < shelfHigh) {
+        const sStart = Math.min(holdArr.length - 1, Math.floor(shelfLow / binHz));
+        const sEnd = Math.min(holdArr.length - 1, Math.max(sStart, Math.floor(shelfHigh / binHz)));
+        const sVals = [];
+        for (let i = sStart; i <= sEnd; i++) sVals.push(holdArr[i]);
+        if (sVals.length >= 8) {
+          const sP20 = percentile(sVals, 0.2);
+          const sP50 = percentile(sVals, 0.5);
+          const sP80 = percentile(sVals, 0.8);
+          // Flat ultrasonic studio noise shelf (spread <= 5 dB & >= 42 dB below mid ref)
+          if (sP80 - sP20 <= 5.0 && sP50 < refDb - 42.0) {
+            noiseFloorDb = Math.max(noiseFloorDb, sP50);
+            if (useAvg) {
+              const avgSVals = [];
+              for (let i = sStart; i <= sEnd; i++) avgSVals.push(avgArr[i]);
+              if (avgSVals.length > 0) {
+                avgNf = Math.max(avgNf, percentile(avgSVals, 0.35));
+              }
+            }
+          }
+        }
+      }
+
+      noiseFloorDb = Math.max(nfMin, Math.min(nfCap, noiseFloorDb));
       threshold = Math.max(refDb - 60.0, noiseFloorDb + 5.5);
+      if (useAvg) {
+        avgDeadFloor = Math.max(-106.0, Math.min(-84.0, Math.max(avgRefDb - 54.0, avgNf + 4.0)));
+      }
+      deadAvgPeakThreshold = Math.min(-76.0, Math.max(threshold + 5.0, refDb - 46.0));
     } else {
-      // Standard 44.1/48 kHz: track smooth roll-offs down to the visible -100 dB floor
-      // so Live Capture tracks Full Scan closely, while strict narrow-cliff detection below
-      // locks real codec/CD brickwalls (16k / 18k / 20k / 22.05k) onto their vertical edge.
-      const nfLow = Math.max(nyquist - 1500, 22500);
+      // Standard 44.1/48 kHz: anchor threshold to the real near-Nyquist noise floor (both 44.1k
+      // and 48k) without arbitrary bass penalties, so loud clean tracks keep full bandwidth while
+      // avgSpec cross-checking rejects dead-average clipping/resampler shelves.
+      const nfLow = nyquist >= 23500 ? Math.max(nyquist - 1400, 22600) : Math.max(nyquist - 900, 21100);
       const nfHigh = nyquist - 40;
-      let noiseFloorDb = -108;
-      if (nyquist >= 23500 && nfLow < nfHigh) {
+      let noiseFloorDb = -107;
+      let avgNf = -112;
+
+      if (nyquist >= 21000 && nfLow < nfHigh) {
         const nfStart = Math.min(holdArr.length - 1, Math.floor(nfLow / binHz));
         const nfEnd = Math.min(holdArr.length - 1, Math.max(nfStart, Math.floor(nfHigh / binHz)));
         const nfVals = [];
         for (let i = nfStart; i <= nfEnd; i++) nfVals.push(holdArr[i]);
         if (nfVals.length > 0) {
-          noiseFloorDb = Math.max(-116, Math.min(-104, percentile(nfVals, 0.1)));
+          noiseFloorDb = Math.max(-114, Math.min(-101, percentile(nfVals, 0.15)));
+        }
+        if (useAvg) {
+          const avgNfVals = [];
+          for (let i = nfStart; i <= nfEnd; i++) avgNfVals.push(avgArr[i]);
+          if (avgNfVals.length > 0) avgNf = percentile(avgNfVals, 0.15);
         }
       }
-      threshold = Math.min(-99.5, Math.max(refDb - 65.0, noiseFloorDb + 3.5));
+
+      threshold = Math.max(-100.5, Math.min(-93.0, Math.max(refDb - 65.0, noiseFloorDb + 4.5)));
+      if (useAvg) {
+        avgDeadFloor = Math.max(-108.0, Math.min(-99.5, Math.max(avgRefDb - 57.0, avgNf + 3.5)));
+      }
+      deadAvgPeakThreshold = Math.min(-86.0, Math.max(threshold + 7.0, refDb - 48.0));
     }
 
     const stepHz = Math.max(isHiRes ? 400 : 150, Math.ceil(binHz));
@@ -1230,18 +1298,32 @@
       const bStart = Math.min(holdArr.length - 1, Math.floor(f / binHz));
       const bEnd = Math.min(holdArr.length - 1, Math.max(bStart, Math.floor((f + stepHz) / binHz)));
       const slice = [];
+      const avgSlice = useAvg ? [] : null;
       for (let i = bStart; i <= bEnd; i++) {
         slice.push(holdArr[i]);
+        if (avgSlice) avgSlice.push(avgArr[i]);
       }
-      // 90th percentile tracks the displayed Max-Hold peak curve closely while ignoring 1-bin spikes
-      bands.push({ freq: f + stepHz / 2, db: percentile(slice, 0.9) });
+      bands.push({
+        freq: f + stepHz / 2,
+        db: percentile(slice, 0.9),
+        avgDb: avgSlice ? percentile(avgSlice, 0.8) : -140,
+      });
     }
 
     if (bands.length < 4) return { cutoffHz: 8000, refDb, isBrickwall: true };
 
+    const isBandActive = (idx) => {
+      if (bands[idx].db <= threshold) return false;
+      // If sustained average energy is dead at the floor, reject weak transient clipping tails
+      if (useAvg && bands[idx].avgDb <= avgDeadFloor && bands[idx].db <= deadAvgPeakThreshold) {
+        return false;
+      }
+      return true;
+    };
+
     let hitIdx = -1;
     for (let i = bands.length - 1; i >= 1; i--) {
-      if (bands[i].db > threshold && bands[i - 1].db > threshold) {
+      if (isBandActive(i) && isBandActive(i - 1)) {
         hitIdx = i;
         break;
       }
@@ -1249,67 +1331,103 @@
 
     if (hitIdx < 0) return { cutoffHz: 8000, refDb, isBrickwall: true };
 
-    // Strict narrow-window Brickwall Cliff Refinement:
-    // True codec/CD brickwalls (MP3 16k, AAC 18k, Opus 20k, CD 22.05k) drop >= 24 dB within a
-    // narrow ~450 Hz transition (~55+ dB/kHz), whereas Chrome tabCapture's gentle 22-23.5 kHz
-    // anti-aliasing roll-off drops only ~14-20 dB per 450 Hz and will not falsely trigger.
+    // Anti-Resonance-Spike & Avg-Assisted Brickwall Cliff Refinement:
+    // 1) Caps pre-cliff shoulder by the 1.5 kHz wide median baseline so narrow resonance spikes
+    //    (e.g. 15.7k CRT whine or slowed filter ringing) cannot trigger false brickwall cutoffs.
+    // 2) Cross-checks sustained avgSpec to catch codec brickwalls masked by flat clipping shelves.
     const narrowSteps = Math.max(2, Math.min(4, Math.round((isHiRes ? 1000 : 450) / stepHz)));
     const wideSteps = Math.max(narrowSteps + 1, Math.min(6, Math.round((isHiRes ? 1600 : 750) / stepHz)));
+    const widePreSteps = Math.max(wideSteps + 2, Math.round((isHiRes ? 2800 : 1500) / stepHz));
     const belowIdx = Math.max(0, hitIdx - narrowSteps);
     const aboveIdx = Math.min(bands.length - 1, hitIdx + narrowSteps);
     const dropDb = bands[belowIdx].db - bands[aboveIdx].db;
     let isBrickwall = dropDb >= 25;
 
     let refinedIdx = hitIdx;
-    const searchBack = Math.max(wideSteps, Math.round((isHiRes ? 3200 : 3600) / stepHz));
+    const searchBack = Math.max(wideSteps, Math.round((isHiRes ? 3600 : 3800) / stepHz));
     const maxCliffFreq = nyquist - (isHiRes ? 2000 : 1100);
-    let bestSlope = 0;
+    const maxAvgShelfFreq = nyquist - (isHiRes ? 2500 : (nyquist >= 23500 ? 1800 : 1100));
+    const minShelfTailSteps = Math.max(4, Math.round((isHiRes ? 2000 : 1200) / stepHz));
+    let bestScore = 0;
     let bestCliffIdx = -1;
+    let bestCliffPreLevel = -140;
+    let bestCliffIsAvgShelf = false;
 
     for (let k = Math.max(narrowSteps, hitIdx - searchBack); k <= hitIdx; k++) {
       if (bands[k].freq > maxCliffFreq) continue;
-      const preVals = [];
-      for (let j = Math.max(0, k - narrowSteps); j < k; j++) preVals.push(bands[j].db);
-      const postVals = [];
-      for (let j = k; j < Math.min(bands.length, k + narrowSteps + 1); j++) postVals.push(bands[j].db);
-      if (!preVals.length || !postVals.length) continue;
 
-      const preLevel = percentile(preVals, 0.7);
+      const narrowPreVals = [];
+      for (let j = Math.max(0, k - narrowSteps); j < k; j++) narrowPreVals.push(bands[j].db);
+      const widePreVals = [];
+      const widePreAvgVals = useAvg ? [] : null;
+      for (let j = Math.max(0, k - widePreSteps); j < k; j++) {
+        widePreVals.push(bands[j].db);
+        if (widePreAvgVals) widePreAvgVals.push(bands[j].avgDb);
+      }
+      const postVals = [];
+      for (let j = k; j < Math.min(bands.length, k + narrowSteps + 1); j++) {
+        postVals.push(bands[j].db);
+      }
+      if (!narrowPreVals.length || !widePreVals.length || !postVals.length) continue;
+
+      const narrowPre = percentile(narrowPreVals, 0.7);
+      const widePre = percentile(widePreVals, 0.5);
+      const preLevel = Math.min(narrowPre, widePre + 3.0);
       const postLevel = percentile(postVals, 0.5);
       const narrowSlope = preLevel - postLevel;
 
       const immediateDrop =
-        bands[Math.max(0, k - 1)].db -
+        Math.min(bands[Math.max(0, k - 1)].db, widePre + 4.0) -
         bands[Math.min(bands.length - 1, k + narrowSteps - 1)].db;
 
       const tailVals = [];
+      const tailAvgVals = useAvg ? [] : null;
       for (let j = Math.min(bands.length - 1, k + wideSteps); j < bands.length; j++) {
         tailVals.push(bands[j].db);
+        if (tailAvgVals) tailAvgVals.push(bands[j].avgDb);
       }
       const tailPeak = tailVals.length ? percentile(tailVals, 0.85) : -140;
 
-      if (
+      const isClassicBrickwall =
         narrowSlope >= 24 &&
-        immediateDrop >= 22 &&
+        immediateDrop >= 20 &&
         preLevel > refDb - 36 &&
-        tailPeak < preLevel - 24
+        tailPeak < preLevel - 22;
+
+      let isAvgShelfBrickwall = false;
+      if (
+        useAvg &&
+        widePreAvgVals.length &&
+        tailAvgVals.length >= minShelfTailSteps &&
+        bands[k].freq <= maxAvgShelfFreq
       ) {
-        if (narrowSlope > bestSlope) {
-          bestSlope = narrowSlope;
+        const preAvgLevel = percentile(widePreAvgVals, 0.6);
+        const tailAvgPeak = percentile(tailAvgVals, 0.85);
+        isAvgShelfBrickwall =
+          preAvgLevel > avgDeadFloor + 4.0 &&
+          tailAvgPeak <= avgDeadFloor &&
+          narrowSlope >= 14 &&
+          tailPeak < preLevel - 15 &&
+          preLevel > refDb - 38;
+      }
+
+      if (isClassicBrickwall || isAvgShelfBrickwall) {
+        const score = narrowSlope + (isAvgShelfBrickwall ? 6 : 0);
+        if (score > bestScore) {
+          bestScore = score;
           bestCliffIdx = k;
+          bestCliffPreLevel = preLevel;
+          bestCliffIsAvgShelf = isAvgShelfBrickwall;
         }
       }
     }
 
     if (bestCliffIdx >= 0) {
       isBrickwall = true;
-      const shVals = [];
-      for (let j = Math.max(0, bestCliffIdx - narrowSteps); j < bestCliffIdx; j++) {
-        shVals.push(bands[j].db);
-      }
-      const shoulderRef = percentile(shVals, 0.7);
-      const midDrop = shoulderRef - 18.0;
+      const midDrop = bestCliffPreLevel - 16.0;
       refinedIdx = bestCliffIdx;
+      let snapped = false;
+
       for (
         let j = Math.max(0, bestCliffIdx - narrowSteps);
         j < Math.min(bands.length - 1, bestCliffIdx + narrowSteps);
@@ -1317,7 +1435,22 @@
       ) {
         if (bands[j].db >= midDrop && bands[j + 1].db < midDrop) {
           refinedIdx = j;
+          snapped = true;
           break;
+        }
+      }
+
+      if (!snapped && bestCliffIsAvgShelf && useAvg) {
+        const avgCross = avgDeadFloor + 3.0;
+        for (
+          let j = Math.max(0, bestCliffIdx - narrowSteps);
+          j < Math.min(bands.length - 1, bestCliffIdx + narrowSteps);
+          j++
+        ) {
+          if (bands[j].avgDb >= avgCross && bands[j + 1].avgDb < avgCross) {
+            refinedIdx = j;
+            break;
+          }
         }
       }
     }
@@ -1473,11 +1606,12 @@
     if (tbl) return tbl;
 
     const bitRev = new Uint32Array(n);
-    const hann = new Float32Array(n);
+    const win = new Float32Array(n);
     const half = n >> 1;
     const cos = new Float32Array(half);
     const sin = new Float32Array(half);
     const bits = Math.round(Math.log2(n));
+    const denom = n - 1;
 
     for (let i = 0; i < n; i++) {
       let x = i;
@@ -1487,7 +1621,9 @@
         x >>= 1;
       }
       bitRev[i] = y;
-      hann[i] = 0.5 * (1 - Math.cos((2 * Math.PI * i) / (n - 1)));
+      // Blackman window (alpha = 0.16) matching Web Audio API AnalyserNode sidelobe rejection
+      const phase = (2 * Math.PI * i) / denom;
+      win[i] = 0.42 - 0.5 * Math.cos(phase) + 0.08 * Math.cos(2 * phase);
     }
     for (let k = 0; k < half; k++) {
       const angle = (-2 * Math.PI * k) / n;
@@ -1495,7 +1631,7 @@
       sin[k] = Math.sin(angle);
     }
 
-    tbl = { bitRev, hann, cos, sin };
+    tbl = { bitRev, win, hann: win, cos, sin };
     fftTableCache.set(n, tbl);
     return tbl;
   }
@@ -1536,38 +1672,69 @@
     }
   }
 
-  function makeHighShelfCoeffs(sr, f0, gainDb, Q) {
-    const A = Math.pow(10, gainDb / 40);
-    const w0 = (2 * Math.PI * f0) / sr;
-    const cosw = Math.cos(w0);
-    const sinw = Math.sin(w0);
-    const alpha = sinw / (2 * Q);
-    const twoSqrtAAlpha = 2 * Math.sqrt(A) * alpha;
+  // Exact ITU-R BS.1770-4 Stage 1 Pre-Filter (High-Shelf) at arbitrary sample rate
+  function makeKWeightingShelfCoeffs(sr) {
+    const f0 = 1681.974450955533;
+    const G = 3.999843853973347;
+    const Q = 0.7071752369554196;
+    const K = Math.tan((Math.PI * f0) / sr);
+    const Vh = Math.pow(10, G / 20);
+    const Vb = Math.pow(Vh, 0.4996667741545416);
+    const a0 = 1 + K / Q + K * K;
 
-    const b0 = A * (A + 1 + (A - 1) * cosw + twoSqrtAAlpha);
-    const b1 = -2 * A * (A - 1 + (A + 1) * cosw);
-    const b2 = A * (A + 1 + (A - 1) * cosw - twoSqrtAAlpha);
-    const a0 = A + 1 - (A - 1) * cosw + twoSqrtAAlpha;
-    const a1 = 2 * (A - 1 - (A + 1) * cosw);
-    const a2 = A + 1 - (A - 1) * cosw - twoSqrtAAlpha;
-
-    return { b0: b0 / a0, b1: b1 / a0, b2: b2 / a0, a1: a1 / a0, a2: a2 / a0 };
+    return {
+      b0: (Vh + (Vb * K) / Q + K * K) / a0,
+      b1: (2 * (K * K - Vh)) / a0,
+      b2: (Vh - (Vb * K) / Q + K * K) / a0,
+      a1: (2 * (K * K - 1)) / a0,
+      a2: (1 - K / Q + K * K) / a0,
+    };
   }
 
-  function makeHighPassCoeffs(sr, f0, Q) {
-    const w0 = (2 * Math.PI * f0) / sr;
-    const cosw = Math.cos(w0);
-    const sinw = Math.sin(w0);
-    const alpha = sinw / (2 * Q);
+  // Exact ITU-R BS.1770-4 Stage 2 RLB Weighting (High-Pass) at arbitrary sample rate
+  function makeKWeightingHpCoeffs(sr) {
+    const f0 = 38.13547087602444;
+    const Q = 0.5003270373238773;
+    const K = Math.tan((Math.PI * f0) / sr);
+    const a0 = 1 + K / Q + K * K;
 
-    const b0 = (1 + cosw) / 2;
-    const b1 = -(1 + cosw);
-    const b2 = (1 + cosw) / 2;
-    const a0 = 1 + alpha;
-    const a1 = -2 * cosw;
-    const a2 = 1 - alpha;
+    return {
+      b0: 1.0,
+      b1: -2.0,
+      b2: 1.0,
+      a1: (2 * (K * K - 1)) / a0,
+      a2: (1 - K / Q + K * K) / a0,
+    };
+  }
 
-    return { b0: b0 / a0, b1: b1 / a0, b2: b2 / a0, a1: a1 / a0, a2: a2 / a0 };
+  // Build exact ITU-R BS.1770-4 K-Weighting nodes for live Web Audio contexts.
+  // Uses IIRFilterNode (bit-exact match with offline Full Scan; avoids BiquadFilterNode's
+  // dB-unit Q bug on highpass filters which previously over-boosted 30-100 Hz sub-bass).
+  function createKWeightingNodes(audioCtx) {
+    const sr = audioCtx.sampleRate || 48000;
+    const s = makeKWeightingShelfCoeffs(sr);
+    const h = makeKWeightingHpCoeffs(sr);
+
+    if (typeof audioCtx.createIIRFilter === "function") {
+      const kShelf = audioCtx.createIIRFilter([s.b0, s.b1, s.b2], [1, s.a1, s.a2]);
+      const kHighpass = audioCtx.createIIRFilter([h.b0, h.b1, h.b2], [1, h.a1, h.a2]);
+      kShelf.connect(kHighpass);
+      return { input: kShelf, output: kHighpass, nodes: [kShelf, kHighpass] };
+    }
+
+    // Safe fallback if IIRFilterNode is unavailable (convert linear Q=0.5003 -> -6.015 dB)
+    const kShelf = audioCtx.createBiquadFilter();
+    kShelf.type = "highshelf";
+    kShelf.frequency.value = 1681.974;
+    kShelf.gain.value = 3.9998;
+
+    const kHighpass = audioCtx.createBiquadFilter();
+    kHighpass.type = "highpass";
+    kHighpass.frequency.value = 38.135;
+    kHighpass.Q.value = 20 * Math.log10(0.5003270373238773);
+
+    kShelf.connect(kHighpass);
+    return { input: kShelf, output: kHighpass, nodes: [kShelf, kHighpass] };
   }
 
   function applyBiquadInPlace(arr, c) {
@@ -1643,8 +1810,8 @@
     // K-Weighting pass for EBU R128: Integrated, Max Momentary, Max Short-Term, LRA & PLR
     const kL = new Float32Array(chL);
     const kR = new Float32Array(right);
-    const shelfC = makeHighShelfCoeffs(sr, 1681.974, 3.9998, 0.7071);
-    const hpC = makeHighPassCoeffs(sr, 38.135, 0.5003);
+    const shelfC = makeKWeightingShelfCoeffs(sr);
+    const hpC = makeKWeightingHpCoeffs(sr);
     applyBiquadInPlace(kL, shelfC);
     applyBiquadInPlace(kL, hpC);
     applyBiquadInPlace(kR, shelfC);
@@ -1704,51 +1871,67 @@
     const SPECTRUM_BINS = 128;
     const binCount = scanFftSize >> 1;
     const fullMaxHold = new Float32Array(binCount).fill(-140);
-    const fullAvgAccum = new Float64Array(binCount);
+    const fullAvgAccum = new Float64Array(binCount);    // dB mean for intermittent-clipping rejection in cutoff
+    const fullPowerAccum = new Float64Array(binCount);  // Linear RMS power mean for accurate visual spectrum bars
     let activeSlices = 0;
 
     const re = new Float32Array(scanFftSize);
     const im = new Float32Array(scanFftSize);
     const sliceDb = new Float32Array(binCount);
+    const slicePow = new Float64Array(binCount);
+    const colMaxDb = new Float32Array(binCount);
     const wfCols = new Array(NUM_COLS);
     const invN = 1 / scanFftSize;
+    const invNSq = invN * invN;
     const hann = fftTables.hann;
     const binHz = sr / scanFftSize;
     const midStart = Math.min(binCount - 1, Math.floor(300 / binHz));
     const midEnd = Math.min(binCount - 1, Math.max(midStart, Math.floor(5000 / binHz)));
 
+    // Multi-slice transient oversampling for shorter FFT windows (512/1024/2048-pt)
+    const maxStart = Math.max(0, len - scanFftSize);
+    const subSlices = scanFftSize <= 1024 ? 3 : scanFftSize <= 2048 ? 2 : 1;
+
     for (let c = 0; c < NUM_COLS; c++) {
-      const center = Math.floor(((c + 0.5) / NUM_COLS) * Math.max(1, len - scanFftSize));
-      const offset = Math.max(0, Math.min(Math.max(0, len - scanFftSize), center));
+      if (subSlices > 1) colMaxDb.fill(-140);
 
-      for (let i = 0; i < scanFftSize; i++) {
-        const idx = offset + i;
-        const sample = idx < len ? 0.5 * (chL[idx] + right[idx]) : 0;
-        re[i] = sample * hann[i];
-        im[i] = 0;
-      }
+      for (let s = 0; s < subSlices; s++) {
+        const frac = (c + (s + 0.5) / subSlices) / NUM_COLS;
+        const offset = Math.max(0, Math.min(maxStart, Math.floor(frac * Math.max(1, maxStart))));
 
-      runRadix2Fft(re, im, scanFftSize, fftTables);
-
-      let sliceMidPeak = -160;
-      for (let b = 0; b < binCount; b++) {
-        const mag = Math.sqrt(re[b] * re[b] + im[b] * im[b]) * invN;
-        const db = mag > 1e-7 ? 20 * Math.log10(mag) : -140;
-        sliceDb[b] = db;
-        if (b >= midStart && b <= midEnd && db > sliceMidPeak) {
-          sliceMidPeak = db;
+        for (let i = 0; i < scanFftSize; i++) {
+          const idx = offset + i;
+          const sample = idx < len ? 0.5 * (chL[idx] + right[idx]) : 0;
+          re[i] = sample * hann[i];
+          im[i] = 0;
         }
-      }
 
-      if (sliceMidPeak > -64) {
-        activeSlices += 1;
+        runRadix2Fft(re, im, scanFftSize, fftTables);
+
+        let sliceMidPeak = -160;
         for (let b = 0; b < binCount; b++) {
-          if (sliceDb[b] > fullMaxHold[b]) fullMaxHold[b] = sliceDb[b];
-          fullAvgAccum[b] += sliceDb[b];
+          const pwr = (re[b] * re[b] + im[b] * im[b]) * invNSq;
+          const db = pwr > 1e-14 ? 10 * Math.log10(pwr) : -140;
+          slicePow[b] = pwr;
+          sliceDb[b] = db;
+          if (subSlices > 1 && db > colMaxDb[b]) colMaxDb[b] = db;
+          if (b >= midStart && b <= midEnd && db > sliceMidPeak) {
+            sliceMidPeak = db;
+          }
+        }
+
+        if (sliceMidPeak > -64) {
+          activeSlices += 1;
+          for (let b = 0; b < binCount; b++) {
+            const db = sliceDb[b];
+            if (db > fullMaxHold[b]) fullMaxHold[b] = db;
+            fullAvgAccum[b] += db;
+            fullPowerAccum[b] += slicePow[b];
+          }
         }
       }
 
-      wfCols[c] = downsampleForCanvas(sliceDb, WF_BINS);
+      wfCols[c] = downsampleForCanvas(subSlices > 1 ? colMaxDb : sliceDb, WF_BINS);
 
       if (onProgress && c > 0 && c % 45 === 0) {
         const pct = Math.min(97, 58 + Math.round((c / NUM_COLS) * 39));
@@ -1757,15 +1940,20 @@
     }
 
     const fullAvgSpec = new Float32Array(binCount);
+    const fullRmsSpec = new Float32Array(binCount);
     if (activeSlices > 0) {
+      const invSlices = 1 / activeSlices;
       for (let b = 0; b < binCount; b++) {
-        fullAvgSpec[b] = fullAvgAccum[b] / activeSlices;
+        fullAvgSpec[b] = fullAvgAccum[b] * invSlices;
+        const avgPwr = fullPowerAccum[b] * invSlices;
+        fullRmsSpec[b] = avgPwr > 1e-14 ? 10 * Math.log10(avgPwr) : -140;
       }
     } else {
       fullAvgSpec.fill(-140);
+      fullRmsSpec.fill(-140);
     }
 
-    const cutoffRes = detectCutoffHz(fullMaxHold, sr, scanFftSize);
+    const cutoffRes = detectCutoffHz(fullMaxHold, sr, scanFftSize, fullAvgSpec);
     const scanMs = Math.round(performance.now() - t0);
     const avgKbps = duration > 0.2 ? Math.round((fileBytes * 8) / duration / 1000) : 0;
     const r1 = (v) => (v !== null && Number.isFinite(v) ? Math.round(v * 10) / 10 : null);
@@ -1801,9 +1989,9 @@
       scanMs,
       cutoffHz: cutoffRes.cutoffHz,
       isBrickwall: cutoffRes.isBrickwall,
-      liveBins: downsampleForCanvas(fullAvgSpec, SPECTRUM_BINS),
+      liveBins: downsampleForCanvas(fullRmsSpec, SPECTRUM_BINS),
       maxBins: downsampleForCanvas(fullMaxHold, SPECTRUM_BINS),
-      logLiveBins: computeLog31Bins(fullAvgSpec, sr, scanFftSize),
+      logLiveBins: computeLog31Bins(fullRmsSpec, sr, scanFftSize),
       logMaxBins: computeLog31Bins(fullMaxHold, sr, scanFftSize),
       wfCols,
       peakDbfs: r1(peakDbfs),
@@ -1973,6 +2161,7 @@
     computeGatedIntegratedLufs,
     computeLraLu,
     EbuR128Tracker,
+    createKWeightingNodes,
     detectCutoffHz,
     downsampleForCanvas,
     downsampleToArray,

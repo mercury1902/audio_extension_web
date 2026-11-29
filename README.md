@@ -25,28 +25,29 @@ A Manifest V3 Chrome extension for real-time audio bitrate telemetry, **EBU R128
 
 ### Layer 2: Real-Time Spectral, Stereo & EBU R128 Broadcast Loudness Analysis
 
-* **Selectable FFT Window Size (`512`–`16384` pts):** Switch seamlessly between `512`, `1024`, `2048`, `4096` (default), `8192`, and `16384` points during live playback without clearing the running spectrogram, sample timer, or loudness accumulators — automatically resampling the Max-Hold envelope with narrow-bin gain compensation.
+* **Selectable FFT Window Size (`512`–`16384` pts):** Switch seamlessly between `512`, `1024`, `2048`, `4096` (default), `8192`, and `16384` points during live playback without clearing the running spectrogram, sample timer, or loudness accumulators — automatically resampling both `maxHold` and `avgSpec` with narrow-bin gain compensation.
 * **Linear & 31-Band Logarithmic Modes (`LIN` / `LOG`):** Toggle between a linear frequency axis (`0 kHz` to Nyquist) for pinpointing high-frequency cutoffs and a standard ISO 31-band 1/3-octave RTA (`20 Hz` to `20 kHz`).
 * **Stereo `L / R` & Phase Correlation Meter (Mono-Safe):** Routes audio through an explicit 2-channel upmix bus before `ChannelSplitterNode(2)` so Mono streams populate both Left and Right bars evenly ($\Phi = +1.00$), alongside real-time Stereo Phase Correlation ($\Phi \in [-1.0, +1.0]$).
-* **Full EBU R128 / ITU-R BS.1770-4 Loudness Suite (Popup & Dashboard):**
-  * Dual-stage K-weighting filter chain tracking **Integrated (`I`)**, **Short-Term 3s / Max Short-Term (`S` / `MaxS`)**, and **Momentary 400ms / Max Momentary (`M` / `MaxM`)** loudness in **LUFS**.
+* **Broadcast-Accurate EBU R128 / ITU-R BS.1770-4 Loudness Suite (Popup & Dashboard):**
+  * Uses an exact bilinear-transformed **`IIRFilterNode`** K-weighting chain shared with offline Full Scan (synchronized to exact `25 ms` / `50 ms` ticks with automatic time-buffer scaling up to `4096` / `8192` samples at Hi-Res `96 kHz` rates) so live **Integrated (`I`)**, **Short-Term (`S` / `MaxS`)**, and **Momentary (`M` / `MaxM`)** readings stay within $\pm 0.1\text{ LUFS}$ of full-track offline scans.
   * **Loudness Range (`LRA` in `LU`):** Calculated per EBU Tech 3342 using dual-gated 3-second blocks (`-70 LUFS` absolute / `-20 LU` relative, 10th to 95th percentile).
   * **Peak-to-Loudness Ratio (`PLR` in `dB`):** Real-time and full-track dynamic headroom metric ($\text{PLR} = \text{Max True Peak} - \text{Integrated LUFS}$).
   * **4x Oversampled True Peak (`dBTP`) & Crest Factor (`DR`):** Catmull-Rom cubic interpolation inter-sample peak detector with clipping alerts.
-* **Time-Calibrated Waterfall Spectrogram (Spek / foobar2000-Style):**
-  * Synchronized `30 cols/sec` timeline across the Offscreen ring buffer (`540` cols = `18.0s`), Popup (`420` cols = `14.0s`), and Dashboard (`540` cols = `18.0s`) so reopening the Popup or Dashboard hydrates the full window with zero blank gaps or timestamp drift.
+* **260Hz-Optimized Time-Calibrated Waterfall Spectrogram (Spek / foobar2000-Style):**
+  * Circular ring-buffer canvas indexing (`wfWriteCol`) eliminates per-column GPU self-copies and `Float32Array.copyWithin` memory shifts, paired with `{ alpha: false }` opaque 2D contexts, `ResizeObserver` dimension caching, cached gradients, and idle IPC gating (`abp_ui_stream`) when Popup/Dashboard are closed.
+  * Synchronized `30 cols/sec` timeline across the Offscreen ring buffer (`540` cols = `18.0s`), Popup (`420` cols = `14.0s`), and Dashboard (`540` cols = `18.0s`) for seamless history hydration.
   * High-contrast perceptual gamma curve ($\gamma = 0.72$), `-24 dB` ceiling, 1px vertical harmonic body thickening, 5 selectable color palettes (`Inferno`, `Foobar`, `Spek`, `Viridis`, `Mono`), adjustable dynamic noise floors (`-90 dB`, `-105 dB`, `-120 dB`), and an interactive crosshair HUD.
-* **Precision Cutoff & Cross-Layer Authenticity Verification:**
-  * Combines FFT bin-width noise-floor compensation (keeping Hi-Res `96 kHz` / `192 kHz` cutoffs consistent across FFT sizes) with narrow-window (`450 Hz`) brickwall cliff detection ($\ge 24\text{ dB}$ drop) and visible `-99.5 dB` peak-edge alignment.
-  * Keeps Live Capture (`POPUP`) and Offline (`FULL SCAN`) cutoffs tightly synchronized on both brickwall lossy codecs (e.g., `Opus ~20.1 kHz`) and smooth full-bandwidth lossless tracks (`48 kHz ~23.4–23.8 kHz`).
+* **Unified Blackman + Dual-Spectrum Cutoff Verification:**
+  * Uses identical **Blackman** ($\alpha = 0.16$) FFT windowing in both Live Capture and Offline Full Scan, cross-checking `maxHold` against accumulated `avgSpec` to reject intermittent clipping shelves on hot masters while preserving full bandwidth on clean `44.1` / `48 kHz` tracks.
+  * Caps brickwall pre-cliff shoulders against a `1.5 kHz` wide median baseline so narrow resonance spikes cannot trigger false cutoffs, and inspects pre-rolloff ultrasonic shelves (`38–43.8 kHz`) on Hi-Res `96 kHz`+ streams to keep Live and Full-Scan Hi-Res cutoffs tightly aligned.
 * **One-Click `Copy Spec` & Persistent Preferences:** Copy a formatted single-line forensic report (`Title | Codec Bitrate (Bit-Depth / Sample Rate) | Enc | Cutoff | EBU R128 | TP | DR | Phase | FFT`) to clipboard, with all UI preferences (`fftSize`, palette, dB floor, `LIN`/`LOG`, `Audible tabs only`) automatically persisted via `chrome.storage.local`.
 
 ### Web Worker Accelerated Drag & Drop & Offline Full-Track Hi-Res Scanner
 
 * **Direct Drag & Drop (Popup & Dashboard):** Drag and drop local audio files (`FLAC`, `WAV`, `Opus`, `WebM`, `MP3`, `M4A`, `ALAC`, `AAC`, `OGG`, `AIFF`) directly onto the **Popup** or **Dashboard** (supports dropping multiple files at once or using **`+ Open File`** on the Dashboard) — no intermediate browser tab or `file://` permission required.
-* **Non-Blocking Web Worker DSP (`dsp_worker.js`):** Transfers decoded `Float32Array` channels zero-copy to a dedicated background worker for 4x True Peak, Zero-Pad bit-depth checks, K-weighted EBU R128, and 540-column Radix-2 FFT with live progress updates (`0%` to `100%`).
+* **Non-Blocking Web Worker DSP (`dsp_worker.js`):** Transfers decoded `Float32Array` channels zero-copy to a dedicated background worker for 4x True Peak, Zero-Pad bit-depth checks, exact K-weighted EBU R128, linear RMS power spectrum bars, and 540-column Blackman Radix-2 FFT (with automatic `2x`/`3x` transient oversampling at `512`–`2048-pt`) with live progress updates (`0%` to `100%`).
 * **Low-RAM Re-Scanning:** Retains lightweight `File` references instead of holding raw `ArrayBuffer` payloads in memory, re-reading only when switching FFT resolution (`512`–`16384`).
-* **Bypasses Browser 48 kHz Live Ceiling:** Decodes local files via `OfflineAudioContext` at their **native header sample rate** (e.g., `96.0 kHz` with `48 kHz` Nyquist ceiling, `192.0 kHz` with `96 kHz` Nyquist), rendering a crisp `540 x 204` full-track spectrogram (`0:00` to end) in ~0.5–1.5 seconds.
+* **Bypasses Browser 48 kHz Live Ceiling:** Decodes local files via `OfflineAudioContext` at their **native header sample rate** (e.g., `96.0 kHz` with `48 kHz` Nyquist ceiling, `192.0 kHz` with `96 kHz` Nyquist), rendering a crisp `540 x 204` full-track spectrogram (`0:00` to end) in ~0.4–1.3 seconds.
 
 ### Popup & Multi-Tab Dashboard
 
@@ -55,32 +56,39 @@ A Manifest V3 Chrome extension for real-time audio bitrate telemetry, **EBU R128
 
 ## Changelog
 
+### v1.0.7
+* **Bit-Exact Live EBU R128 K-Weighting (`IIRFilterNode`):** Replaced live `BiquadFilterNode` chains in `offscreen.js` and `dashboard.js` with exact bilinear-transformed ITU-R BS.1770-4 `IIRFilterNode` filters (`createKWeightingNodes`), fixing Web Audio's dB-unit high-pass `Q` over-boost (`30–100 Hz`) so Live `I`/`LRA`/`PLR` readings align within $\pm 0.1\text{ LUFS}$ of Full Scan; automatically scales live time-domain buffers (`4096`/`8192`) for Hi-Res sample rates (`> 50 kHz`).
+* **Hi-Res `96 kHz` Live vs. Full-Scan Cutoff Alignment:** Added flat ultrasonic noise-shelf detection (`38–43.8 kHz`) alongside near-Nyquist sampling so Windows/Chrome's `44–48 kHz` live anti-aliasing roll-off no longer pulls Hi-Res cutoffs above Full Scan.
+* **Linear RMS Power Spectrum Bars for Full Scan:** Switched Full-Scan spectrum bars (`liveBins`/`logLiveBins`) from arithmetic dB averaging to linear RMS power averaging so quiet passages do not hide ultrasonic energy above `26 kHz`, while keeping dB-mean `avgSpec` for cutoff clipping-shelf detection.
+
+### v1.0.6
+* **Unified Blackman + Dual-Spectrum Cutoff Engine:** Unified offline Full-Scan windowing to Blackman ($\alpha = 0.16$) matching Chrome's `AnalyserNode`, cross-checked `maxHold` with accumulated `avgSpec` in both Live and Full Scan (removing `cutoffHold` and bass-penalty offsets), extended near-Nyquist noise-floor estimation to `44.1 kHz` tracks, added `1.5 kHz` wide-median shoulder clamping to reject narrow resonance spikes, and excluded Chrome's `22.2–24.0 kHz` live roll-off from `avgSpec` shelf clamping.
+
+### v1.0.5
+* **Bass Clipping & Short-FFT Cutoff Hardening:** Added heavy-bass clipping protection and short-FFT bin compensation for loud resampled masters (`44.1 → 48 kHz`), later unified into the `avgSpec` + Blackman engine in `v1.0.6`.
+
+### v1.0.4
+* **260Hz Smoothness & Zero-Allocation Canvas Pipeline:** Converted live Waterfall rendering in `popup.js` and `dashboard.js` to circular ring-buffer indexing (`wfWriteCol`), enabled `{ alpha: false }` on all opaque 2D contexts, cached gradients and `ResizeObserver` canvas metrics outside `requestAnimationFrame`, and added `abp_ui_stream` port tracking to suppress offscreen IPC broadcasts when no UI is open.
+* **Continuous Waveform Coverage & Multi-Slice Offline FFT:** Standardized `offscreen.js` to `25 ms` ticks and `dashboard.js` local probes to `50 ms` ticks with `4096`-sample buffers (exact divisors of `100 ms` / `400 ms` / `3000 ms` EBU windows), and added `2x`/`3x` transient sub-slice oversampling for `512`–`2048-pt` offline Full Scans.
+
 ### v1.0.3
-* **Live vs. Full-Scan Cutoff Synchronization:** Tightened brickwall cliff detection to a narrow `450 Hz` transition window ($\ge 24\text{ dB}$ narrow drop, $\ge 22\text{ dB}$ immediate drop) and aligned standard 44.1/48 kHz roll-off tracking to `-99.5 dB` so smooth 48 kHz lossless live captures track peak edges closely (`~23.4–23.8 kHz`) while keeping lossy brickwall codecs locked accurately (`Opus ~20.1 kHz`).
-* **Raw Tab-Capture Audio Constraints:** Disabled WebRTC APM audio processing flags (`googEchoCancellation`, `googAutoGainControl`, `googNoiseSuppression`, `googHighpassFilter`, `googTypingNoiseDetection`) on `offscreen.js` tab capture with safe fallback.
+* **Live vs. Full-Scan Cutoff Synchronization:** Tightened brickwall cliff detection to a narrow `450 Hz` transition window ($\ge 24\text{ dB}$ narrow drop, $\ge 22\text{ dB}$ immediate drop) and disabled WebRTC APM audio processing flags (`googEchoCancellation`, `googAutoGainControl`, `googNoiseSuppression`, `googHighpassFilter`, `googTypingNoiseDetection`) on `offscreen.js` tab capture.
 
 ### v1.0.2
-* **Lossless Peak-Edge Cutoff Alignment:** Aligned 44.1/48 kHz cutoff threshold (`-98 dB` cap, 90th-percentile band sampling) and excluded the final `1.1 kHz` anti-aliasing zone before Nyquist from brickwall cliff clamping.
+* **Lossless Peak-Edge Cutoff Alignment:** Aligned `44.1`/`48 kHz` cutoff peak-edge tracking with 90th-percentile band sampling and excluded the final `1.1 kHz` anti-aliasing zone before Nyquist from brickwall cliff clamping.
 
 ### v1.0.1
 * **Extensible Binary Magic-Bytes Parser (7 Formats):** Added native binary header & tag parsing for `Ogg` (`OpusHead`/`OpusTags`, `Vorbis`, `Ogg FLAC`), `WebM`/`Matroska` (EBML `CodecID` + `WritingApp`), `MP4`/`M4A` (`ALAC`, `FLAC`, `Opus`, `AAC`, `AC-3`/`E-AC-3` + `ilst` tags), `MP3` (`ID3v2.3/2.4` + MPEG frame sync + `LAME`/`Lavf`), `AIFF`/`AIFC`, and `WAV LIST/INFO`.
-* **Fixed Codec Misdetection:** Restricted URL codec fallback to HTTP MIME types and final filename extensions so parent folder names (e.g., `/FLAC/`) never override the real codec; prioritized verified binary headers across `background.js`, `popup.js`, and `dashboard.js`.
-* **Hi-Res Bin-Width Compensation & Brickwall Refinement:** Compensated Hi-Res cutoff noise floors for FFT bin width ($\Delta f = f_s / N$) so `96 kHz` masters stay consistent across `512`–`16384` FFT sizes.
+* **Fixed Codec Misdetection & Hi-Res Bin-Width Compensation:** Restricted URL codec fallback to MIME types and final filename extensions, and compensated Hi-Res cutoff noise floors for FFT bin width ($\Delta f = f_s / N$).
 
 ### v1.0.0
-* **Web Worker Offline DSP (`dsp_worker.js`):** Moved CPU-heavy offline Full-Track analysis to a dedicated background worker using zero-copy Transferable buffers with live progress reporting (`0%` to `100%`).
-* **Memory Optimization:** Replaced cached `ArrayBuffer` retention with lightweight `File` references for dropped local tracks.
-* **Persistent User Preferences:** Automatically saves and restores FFT size, color palette, dB noise floor, `LIN`/`LOG` scale, and `Audible tabs only` in `chrome.storage.local`.
-* **Mono-Safe Live Stereo Metering:** Inserted an explicit 2-channel upmix bus prior to stereo splitting and K-weighting in `offscreen.js` and `dashboard.js`.
-* **FLAC `VORBIS_COMMENT` Tags & One-Click `Copy Spec`:** Added FLAC metadata/encoder extraction and clipboard spec summary export across Popup and Dashboard; consolidated shared DSP logic in `audio_analyzer.js`.
+* **Web Worker Offline DSP (`dsp_worker.js`):** Moved CPU-heavy offline Full-Track analysis to a dedicated background worker using zero-copy Transferable buffers with live progress reporting (`0%` to `100%`), switched dropped files to lightweight `File` references, added persistent preferences in `chrome.storage.local`, Mono-safe stereo upmixing, FLAC `VORBIS_COMMENT` tags, and one-click `Copy Spec`.
 
 ### v0.9.0
-* **Zero-Pad Bit-Depth Verification:** Added exact WAV PCM trailing-zero inspection and native-rate $2^{23}$ quantization-grid inspection for 24-bit FLAC (`24/24-bit` vs. `16→24 PAD`).
-* **Full EBU R128 Broadcast Suite:** Added 4-cell EBU R128 strip (`I`, `S`/`MaxS`, `LRA`, `PLR`) alongside `M`/`MaxM`, `TP` (`dBTP`), and `DR` in both Popup and Dashboard.
-* **Direct Drag & Drop + Time-Calibrated Waterfall:** Added drag-and-drop and `+ Open File` support, synchronized `30 cols/sec` waterfall history (`540` cols = `18.0s` offscreen ring buffer), and upgraded Full-Scan resolution to `540 x 204`.
+* **Zero-Pad Bit-Depth Verification & Full EBU R128 Suite:** Added WAV PCM trailing-zero and 24-bit FLAC $2^{23}$ quantization-grid checks (`24/24-bit` vs. `16→24 PAD`), 4-cell EBU R128 strip (`I`, `S`/`MaxS`, `LRA`, `PLR`), Direct Drag & Drop, `+ Open File`, and time-calibrated `30 cols/sec` waterfall history.
 
 ### v0.8.0 – v0.8.4
-* **Forensic & Mastering Foundation:** Added pure JS `FLAC`/`WAV` header parsing, Offline Full-Track Hi-Res scanning (`Scan Full`), ITU-R BS.1770-4 LUFS + 4x True Peak, Stereo `L / R` + Phase Correlation ($\Phi$), selectable FFT window sizes (`512`–`16384`) with seamless live switching (`resetSeq` + `resampleMaxHold`), and foobar2000-style spectrogram contrast tuning.
+* **Forensic & Mastering Foundation:** Added pure JS `FLAC`/`WAV` header parsing, Offline Full-Track Hi-Res scanning (`Scan Full`), ITU-R BS.1770-4 LUFS + 4x True Peak, Stereo `L / R` + Phase Correlation ($\Phi$), selectable FFT window sizes (`512`–`16384`), and foobar2000-style spectrogram contrast tuning.
 
 ## Installation (Load Unpacked)
 
@@ -113,17 +121,17 @@ A Manifest V3 Chrome extension for real-time audio bitrate telemetry, **EBU R128
 
 ```text
 audio_extension_web/
-├── manifest.json         # Manifest V3 configuration (v1.0.3) and permissions
+├── manifest.json         # Manifest V3 configuration (v1.0.7) and permissions
 ├── inject_main.js        # MAIN-world MSE hook and HTMLMediaElement scanner
 ├── content_bridge.js     # Isolated-world message relay to background worker
-├── background.js         # Service worker: session state, HTTP/HLS headers, 7-format binary header parser, offscreen lifecycle
-├── audio_analyzer.js     # Shared DSP & forensic engine: 7-format magic-bytes parser, Zero-Pad bit-depth checker, EBU R128 tracker, cutoff detector, preferences & Web Worker dispatcher
-├── dsp_worker.js         # Dedicated background Web Worker for zero-lag offline Radix-2 FFT & EBU R128 processing
+├── background.js         # Service worker: session state, HTTP/HLS headers, 7-format binary header parser, UI port & offscreen lifecycle
+├── audio_analyzer.js     # Shared DSP & forensic engine: 7-format magic-bytes parser, Zero-Pad bit-depth checker, exact IIR K-Weighting & EBU R128 tracker, unified Blackman cutoff detector, linear RMS spectrum & Web Worker dispatcher
+├── dsp_worker.js         # Dedicated background Web Worker for zero-lag offline Blackman Radix-2 FFT & EBU R128 processing
 ├── offscreen.html        # Hidden document host loading audio_analyzer.js and offscreen.js
-├── offscreen.js          # Raw tabCapture DSP: live FFT (512–16384), ISO 31-band RTA, Mono-safe Stereo Phase, EBU R128 & calibrated 30 cols/sec waterfall ring buffer
+├── offscreen.js          # Raw tabCapture DSP: live FFT (512–16384), ISO 31-band RTA, Mono-safe Stereo Phase, exact IIR EBU R128, UI-aware IPC & calibrated 30 cols/sec waterfall ring buffer
 ├── bitrate_chart.js      # Smooth 12-segment bitrate Canvas renderer
 ├── popup.html            # Popup UI (Win32 / foobar2000 dark theme, EBU R128 strip, Copy Spec & Drag-and-Drop overlay)
-├── popup.js              # Popup controller, Stereo/Phase/EBU meter, Spectrum, Spek Waterfall & persistent prefs
+├── popup.js              # Popup controller, 260Hz ring-buffer Waterfall, zero-alpha Canvas pipeline, Stereo/Phase/EBU meter & persistent prefs
 ├── dashboard.html        # Multi-tab Dashboard UI (+ Open File, EBU R128 strip & Drag-and-Drop overlay)
 └── dashboard.js          # Multi-tab grid manager and concurrent Live / Full-Scan / Local-File SpectralProbe engine
 ```
@@ -131,4 +139,4 @@ audio_extension_web/
 ## Known Browser Limitations
 
 * **DRM-Protected Content:** Services using Encrypted Media Extensions / Widevine (e.g., Spotify Web, Netflix) output silence to browser audio capture APIs. Layer 1 MSE bitrate telemetry still functions normally on supported streams.
-* **Live Capture Sample Rate Ceiling:** Real-time `tabCapture` / `AudioContext` monitoring operates at the OS Shared Mode sample rate (typically `48 kHz`, yielding a `24 kHz` Nyquist ceiling). For local Hi-Res files (`96 kHz` / `192 kHz`), use **Drag & Drop**, **`+ Open File`**, or **Scan Full** to decode and analyze the audio at its native sample rate.
+* **Live Capture Sample Rate Ceiling:** Real-time `tabCapture` / `AudioContext` monitoring operates at the OS Shared Mode sample rate (typically `48 kHz`, or `96 kHz` when Windows Shared Mode is configured to `96 kHz`). When playing `44.1 kHz` tracks at `48 kHz` Shared Mode, Chrome's resampler introduces minor anti-imaging transition roll-off; for bit-exact native inspection (`44.1` / `96` / `192 kHz`), use **Drag & Drop**, **`+ Open File`**, or **Scan Full**.

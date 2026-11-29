@@ -17,6 +17,8 @@ let timeDataR = null;
 let kTimeDataL = null;
 let kTimeDataR = null;
 let maxHold = null;
+let avgAccum = null;
+let avgSpec = null;
 
 let totalFrames = 0;
 let activeFrames = 0;
@@ -26,6 +28,7 @@ let cachedRefDb = -140;
 let cachedIsBrickwall = false;
 let latestFrame = null;
 let resetSeq = 0;
+let uiActive = true;
 
 // Calibrated 30 cols/sec Waterfall History ring buffer (540 cols = exact 18.0s)
 const WF_HISTORY_COLS_PER_SEC = 30;
@@ -38,12 +41,12 @@ let wfHistAccumSec = 0;
 // Rolling Dynamic Range, Phase Correlation & Full EBU R128 Tracker
 let smoothCrestDb = null;
 let smoothPhaseCorr = null;
-const INTERVAL_MS = 30;
+const INTERVAL_MS = 25; // Exact divisor of 100ms hop, 400ms Momentary & 3000ms Short-Term
 const ebuTracker = new AA.EbuR128Tracker(INTERVAL_MS);
 
 let currentFftSize = AA.DEFAULT_FFT_SIZE;
 const TIME_FFT_SIZE = 2048;
-const CUTOFF_EVERY_N_TICKS = 4;
+const CUTOFF_EVERY_N_TICKS = 5; // 125ms cutoff update cadence
 const DISPLAY_BINS = 128;
 const MIN_DB = -105;
 const MAX_DB = -15;
@@ -51,7 +54,10 @@ const MAX_DB = -15;
 function resetSpectrum() {
   resetSeq += 1;
   if (analyser) {
-    maxHold = new Float32Array(analyser.frequencyBinCount).fill(-140);
+    const bins = analyser.frequencyBinCount;
+    maxHold = new Float32Array(bins).fill(-140);
+    avgAccum = new Float64Array(bins);
+    avgSpec = new Float32Array(bins).fill(-140);
   }
   totalFrames = 0;
   activeFrames = 0;
@@ -89,6 +95,8 @@ function stopCapture() {
   kAnalyserR = null;
   capturedTabId = null;
   latestFrame = null;
+  avgAccum = null;
+  avgSpec = null;
   wfHistory = [];
   wfHistPendingBins = null;
   wfHistLastTs = 0;
@@ -233,14 +241,30 @@ function analyzeTick() {
   if (frameMidPeak > -64) {
     activeFrames += 1;
     for (let i = 0; i < freqData.length; i++) {
-      if (freqData[i] > maxHold[i]) {
-        maxHold[i] = freqData[i];
+      const raw = freqData[i];
+      const val = raw > -140 ? raw : -140;
+      if (val > maxHold[i]) {
+        maxHold[i] = val;
+      }
+      if (avgAccum) {
+        avgAccum[i] += val;
       }
     }
   }
 
   if (totalFrames % CUTOFF_EVERY_N_TICKS === 0 || cachedCutoffHz === null) {
-    const res = AA.detectCutoffHz(maxHold, sampleRate, currentFftSize);
+    if (avgSpec && avgAccum && activeFrames > 0) {
+      const invFrames = 1 / activeFrames;
+      for (let i = 0; i < avgSpec.length; i++) {
+        avgSpec[i] = avgAccum[i] * invFrames;
+      }
+    }
+    const res = AA.detectCutoffHz(
+      maxHold,
+      sampleRate,
+      currentFftSize,
+      activeFrames > 0 ? avgSpec : null
+    );
     cachedCutoffHz = res.cutoffHz;
     cachedRefDb = res.refDb;
     cachedIsBrickwall = res.isBrickwall;
@@ -277,13 +301,15 @@ function analyzeTick() {
     ...dynamics,
   };
 
-  chrome.runtime
-    .sendMessage({
-      target: "ui",
-      type: "FFT_FRAME",
-      payload: latestFrame,
-    })
-    .catch(() => {});
+  if (uiActive) {
+    chrome.runtime
+      .sendMessage({
+        target: "ui",
+        type: "FFT_FRAME",
+        payload: latestFrame,
+      })
+      .catch(() => {});
+  }
 }
 
 function setFftSize(newSize) {
@@ -293,12 +319,30 @@ function setFftSize(newSize) {
   currentFftSize = valid;
   if (analyser) {
     const prevMaxHold = maxHold;
+    let prevAvgSpec = null;
+    if (avgSpec && avgAccum && activeFrames > 0) {
+      const invFrames = 1 / activeFrames;
+      for (let i = 0; i < avgSpec.length; i++) avgSpec[i] = avgAccum[i] * invFrames;
+      prevAvgSpec = avgSpec;
+    }
     analyser.fftSize = currentFftSize;
     const newBins = analyser.frequencyBinCount;
     freqData = new Float32Array(newBins);
     maxHold = AA.resampleMaxHold(prevMaxHold, prevFftSize, newBins, currentFftSize);
+    avgSpec = prevAvgSpec
+      ? AA.resampleMaxHold(prevAvgSpec, prevFftSize, newBins, currentFftSize)
+      : new Float32Array(newBins).fill(-140);
+    avgAccum = new Float64Array(newBins);
+    if (activeFrames > 0 && prevAvgSpec) {
+      for (let i = 0; i < newBins; i++) avgAccum[i] = avgSpec[i] * activeFrames;
+    }
     // Preserve activeFrames, wfHistory, EBU R128 & Stereo state on FFT switches
-    const res = AA.detectCutoffHz(maxHold, sampleRate, currentFftSize);
+    const res = AA.detectCutoffHz(
+      maxHold,
+      sampleRate,
+      currentFftSize,
+      activeFrames > 0 ? avgSpec : null
+    );
     if (res.cutoffHz) {
       cachedCutoffHz = res.cutoffHz;
       cachedRefDb = res.refDb;
@@ -360,46 +404,44 @@ async function startCapture(tabId, streamId, requestedFftSize) {
   stereoBus.channelInterpretation = "speakers";
   source.connect(stereoBus);
 
+  // Scale time-domain window at Hi-Res sample rates (e.g. 96 kHz -> 4096 = 42.7 ms > 25 ms tick)
+  const timeBufSize = sampleRate > 50000 ? 4096 : TIME_FFT_SIZE;
+
   const splitter = audioCtx.createChannelSplitter(2);
   analyserL = audioCtx.createAnalyser();
   analyserR = audioCtx.createAnalyser();
-  analyserL.fftSize = TIME_FFT_SIZE;
-  analyserR.fftSize = TIME_FFT_SIZE;
+  analyserL.fftSize = timeBufSize;
+  analyserR.fftSize = timeBufSize;
   stereoBus.connect(splitter);
   splitter.connect(analyserL, 0);
   splitter.connect(analyserR, 1);
 
-  // ITU-R BS.1770-4 / EBU R128 K-Weighting chain
-  const kShelf = audioCtx.createBiquadFilter();
-  kShelf.type = "highshelf";
-  kShelf.frequency.value = 1681.974;
-  kShelf.gain.value = 3.9998;
-
-  const kHighpass = audioCtx.createBiquadFilter();
-  kHighpass.type = "highpass";
-  kHighpass.frequency.value = 38.135;
-  kHighpass.Q.value = 0.5003;
+  // Exact ITU-R BS.1770-4 / EBU R128 K-Weighting chain (IIRFilterNode matching Full Scan)
+  const kChain = AA.createKWeightingNodes(audioCtx);
 
   const kSplitter = audioCtx.createChannelSplitter(2);
   kAnalyserL = audioCtx.createAnalyser();
   kAnalyserR = audioCtx.createAnalyser();
-  kAnalyserL.fftSize = TIME_FFT_SIZE;
-  kAnalyserR.fftSize = TIME_FFT_SIZE;
+  kAnalyserL.fftSize = timeBufSize;
+  kAnalyserR.fftSize = timeBufSize;
 
-  stereoBus.connect(kShelf);
-  kShelf.connect(kHighpass);
-  kHighpass.connect(kSplitter);
+  stereoBus.connect(kChain.input);
+  kChain.output.connect(kSplitter);
   kSplitter.connect(kAnalyserL, 0);
   kSplitter.connect(kAnalyserR, 1);
 
   freqData = new Float32Array(analyser.frequencyBinCount);
-  timeDataL = new Float32Array(TIME_FFT_SIZE);
-  timeDataR = new Float32Array(TIME_FFT_SIZE);
-  kTimeDataL = new Float32Array(TIME_FFT_SIZE);
-  kTimeDataR = new Float32Array(TIME_FFT_SIZE);
-  maxHold = new Float32Array(analyser.frequencyBinCount).fill(-140);
+  timeDataL = new Float32Array(timeBufSize);
+  timeDataR = new Float32Array(timeBufSize);
+  kTimeDataL = new Float32Array(timeBufSize);
+  kTimeDataR = new Float32Array(timeBufSize);
+  const bins = analyser.frequencyBinCount;
+  maxHold = new Float32Array(bins).fill(-140);
+  avgAccum = new Float64Array(bins);
+  avgSpec = new Float32Array(bins).fill(-140);
 
   capturedTabId = tabId;
+  uiActive = true;
   resetSeq += 1;
   totalFrames = 0;
   activeFrames = 0;
@@ -468,7 +510,14 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return;
   }
 
+  if (message.type === "OFFSCREEN_SET_UI_ACTIVE") {
+    uiActive = Boolean(message.active);
+    sendResponse({ ok: true });
+    return;
+  }
+
   if (message.type === "OFFSCREEN_GET_STATE") {
+    uiActive = true;
     sendResponse(
       latestFrame
         ? { ...latestFrame, wfHistory, wfHistoryColsPerSec: WF_HISTORY_COLS_PER_SEC }

@@ -17,8 +17,9 @@ let lastRenderTs = 0;
 let analysisTimer = null;
 
 const DEFAULT_FFT_SIZE = AA.DEFAULT_FFT_SIZE;
-const TIME_FFT_SIZE = 2048;
-const ANALYSIS_MS = 120;
+const TIME_FFT_SIZE = 4096; // 85.3ms @ 48kHz — 100% continuous coverage with 50ms analysis tick
+const ANALYSIS_MS = 50;     // Exact divisor of 100ms hop, 400ms Momentary & 3000ms Short-Term
+const LOCAL_CUTOFF_EVERY_N_TICKS = 3; // 150ms cutoff & DOM refresh cadence
 const DISPLAY_BINS = 112;
 
 const MIN_DB = -105;
@@ -216,18 +217,53 @@ function isKnownLosslessCodec(codec) {
   return c === "FLAC" || c === "WAV" || c === "ALAC" || c === "AIFF";
 }
 
+const canvasMetrics = new WeakMap();
+const canvasResizeObserver =
+  typeof ResizeObserver !== "undefined"
+    ? new ResizeObserver((entries) => {
+        const staticProbesToRedraw = new Set();
+        for (const entry of entries) {
+          const el = entry.target;
+          const w = Math.round(entry.contentRect.width);
+          const h = Math.round(entry.contentRect.height);
+          if (w > 0 && h > 0) {
+            const prev = canvasMetrics.get(el);
+            if (!prev || prev.w !== w || prev.h !== h) {
+              canvasMetrics.set(el, { w, h, dpr: 0 });
+              if (el._probeRef && el._probeRef.isFullScan && el._probeRef.fullScanData) {
+                staticProbesToRedraw.add(el._probeRef);
+              }
+            }
+          }
+        }
+        for (const probe of staticProbesToRedraw) {
+          probe.renderFullScanStatic();
+        }
+      })
+    : null;
+
 function syncCanvasDpr(canvasEl, context, fallbackW, fallbackH) {
   const dpr = window.devicePixelRatio || 1;
-  const cssW = canvasEl.clientWidth || fallbackW;
-  const cssH = canvasEl.clientHeight || fallbackH;
-  const targetW = Math.round(cssW * dpr);
-  const targetH = Math.round(cssH * dpr);
-  if (canvasEl.width !== targetW || canvasEl.height !== targetH) {
-    canvasEl.width = targetW;
-    canvasEl.height = targetH;
+  let meta = canvasMetrics.get(canvasEl);
+  if (!meta) {
+    const cssW = canvasEl.clientWidth || fallbackW;
+    const cssH = canvasEl.clientHeight || fallbackH;
+    meta = { w: cssW, h: cssH, dpr: 0 };
+    if (canvasEl.clientWidth > 0 && canvasEl.clientHeight > 0) {
+      canvasMetrics.set(canvasEl, meta);
+    }
   }
-  context.setTransform(dpr, 0, 0, dpr, 0, 0);
-  return { w: cssW, h: cssH };
+  const targetW = Math.round(meta.w * dpr);
+  const targetH = Math.round(meta.h * dpr);
+  if (canvasEl.width !== targetW || canvasEl.height !== targetH || meta.dpr !== dpr) {
+    if (canvasEl.width !== targetW || canvasEl.height !== targetH) {
+      canvasEl.width = targetW;
+      canvasEl.height = targetH;
+    }
+    context.setTransform(dpr, 0, 0, dpr, 0, 0);
+    meta.dpr = dpr;
+  }
+  return { w: meta.w, h: meta.h };
 }
 
 // Delegated to shared AudioAnalyzer module (audio_analyzer.js)
@@ -281,12 +317,15 @@ class SpectralProbe {
 
     if (this.analyser) {
       const bins = this.analyser.frequencyBinCount;
+      const tSize = options.timeFftSize || TIME_FFT_SIZE;
       this.freqData = new Float32Array(bins);
-      this.timeDataL = new Float32Array(TIME_FFT_SIZE);
-      this.timeDataR = new Float32Array(TIME_FFT_SIZE);
-      this.kTimeDataL = new Float32Array(TIME_FFT_SIZE);
-      this.kTimeDataR = new Float32Array(TIME_FFT_SIZE);
+      this.timeDataL = new Float32Array(tSize);
+      this.timeDataR = new Float32Array(tSize);
+      this.kTimeDataL = new Float32Array(tSize);
+      this.kTimeDataR = new Float32Array(tSize);
       this.maxHold = new Float32Array(bins).fill(-140);
+      this.avgAccum = new Float64Array(bins);
+      this.avgSpec = new Float32Array(bins).fill(-140);
     } else {
       this.freqData = null;
       this.timeDataL = null;
@@ -294,6 +333,8 @@ class SpectralProbe {
       this.kTimeDataL = null;
       this.kTimeDataR = null;
       this.maxHold = null;
+      this.avgAccum = null;
+      this.avgSpec = null;
     }
 
     this.totalFrames = 0;
@@ -348,17 +389,23 @@ class SpectralProbe {
     this.wfCanvas = document.createElement("canvas");
     this.wfCanvas.width = WF_WIDTH;
     this.wfCanvas.height = WF_HEIGHT;
-    this.wfCtx = this.wfCanvas.getContext("2d");
+    this.wfCtx = this.wfCanvas.getContext("2d", { alpha: false });
     this.wfColImg = this.wfCtx.createImageData(1, WF_HEIGHT);
     this.wfFullImg = this.wfCtx.createImageData(WF_WIDTH, WF_HEIGHT);
     this.wfDbBuffer = new Float32Array(WF_WIDTH * WF_HEIGHT).fill(-140);
     this.wfColRaw = new Float32Array(WF_HEIGHT);
+    this.wfWriteCol = 0; // Circular ring-buffer head
     this.wfPendingBins = null;
     this.wfAccumSec = 0;
     this.wfHasData = false;
     this.wfPaletteName = options.wfPaletteName || userPrefs.wfPaletteName || "inferno";
     this.wfMinDb = options.wfMinDb ?? userPrefs.wfMinDb ?? -105;
     this.wfHover = { active: false, normX: 0, normY: 0 };
+    this._barGrad = null;
+    this._barGradH = -1;
+    this._legendGrad = null;
+    this._legendKey = "";
+    this._uiTickCounter = 0;
 
     this.clearWaterfall();
     this._buildDom();
@@ -475,11 +522,19 @@ class SpectralProbe {
     this.btnLin = el.querySelector(".js-scale-lin");
     this.btnLog = el.querySelector(".js-scale-log");
     this.barCanvas = el.querySelector(".js-bar-canvas");
-    this.barCtx = this.barCanvas.getContext("2d");
+    this.barCtx = this.barCanvas.getContext("2d", { alpha: false });
     this.meterCanvas = el.querySelector(".js-meter-canvas");
-    this.meterCtx = this.meterCanvas.getContext("2d");
+    this.meterCtx = this.meterCanvas.getContext("2d", { alpha: false });
     this.wfViewCanvas = el.querySelector(".js-wf-canvas");
-    this.wfViewCtx = this.wfViewCanvas.getContext("2d");
+    this.wfViewCtx = this.wfViewCanvas.getContext("2d", { alpha: false });
+    if (canvasResizeObserver) {
+      this.barCanvas._probeRef = this;
+      this.meterCanvas._probeRef = this;
+      this.wfViewCanvas._probeRef = this;
+      canvasResizeObserver.observe(this.barCanvas);
+      canvasResizeObserver.observe(this.meterCanvas);
+      canvasResizeObserver.observe(this.wfViewCanvas);
+    }
     this.cutoffEl = el.querySelector(".js-cutoff");
     this.sampleTimeEl = el.querySelector(".js-sample-time");
     this.bitrateRefEl = el.querySelector(".js-bitrate-ref");
@@ -616,12 +671,32 @@ class SpectralProbe {
 
     if (this.analyser) {
       const prevMaxHold = this.maxHold;
+      let prevAvgSpec = null;
+      if (this.avgSpec && this.avgAccum && this.activeFrames > 0) {
+        const invFrames = 1 / this.activeFrames;
+        for (let i = 0; i < this.avgSpec.length; i++) {
+          this.avgSpec[i] = this.avgAccum[i] * invFrames;
+        }
+        prevAvgSpec = this.avgSpec;
+      }
       this.analyser.fftSize = valid;
       const bins = this.analyser.frequencyBinCount;
       this.freqData = new Float32Array(bins);
       this.maxHold = resampleMaxHold(prevMaxHold, prevFftSize, bins, valid);
+      this.avgSpec = prevAvgSpec
+        ? resampleMaxHold(prevAvgSpec, prevFftSize, bins, valid)
+        : new Float32Array(bins).fill(-140);
+      this.avgAccum = new Float64Array(bins);
+      if (this.activeFrames > 0 && prevAvgSpec) {
+        for (let i = 0; i < bins; i++) this.avgAccum[i] = this.avgSpec[i] * this.activeFrames;
+      }
       this.wfPendingBins = null;
-      const res = detectCutoffHz(this.maxHold, this.sampleRate, this.fftSize);
+      const res = detectCutoffHz(
+        this.maxHold,
+        this.sampleRate,
+        this.fftSize,
+        this.activeFrames > 0 ? this.avgSpec : null
+      );
       if (res.cutoffHz) {
         this.cutoffHz = res.cutoffHz;
         this.isBrickwall = res.isBrickwall;
@@ -712,6 +787,7 @@ class SpectralProbe {
 
   loadFullScanWaterfall(wfCols) {
     this.wfDbBuffer.fill(-140);
+    this.wfWriteCol = 0;
     if (!Array.isArray(wfCols) || !wfCols.length) {
       this.clearWaterfall();
       return;
@@ -866,6 +942,7 @@ class SpectralProbe {
 
   clearWaterfall() {
     this.wfDbBuffer.fill(-140);
+    this.wfWriteCol = 0;
     this.wfPendingBins = null;
     this.wfCtx.fillStyle = "#181818";
     this.wfCtx.fillRect(0, 0, WF_WIDTH, WF_HEIGHT);
@@ -901,11 +978,13 @@ class SpectralProbe {
 
   drawWaterfallDivider() {
     if (!this.wfHasData) return;
-    this.wfDbBuffer.copyWithin(0, WF_HEIGHT * 2);
-    this.wfDbBuffer.fill(-140, (WF_WIDTH - 2) * WF_HEIGHT);
-    this.wfCtx.drawImage(this.wfCanvas, -2, 0);
     this.wfCtx.fillStyle = "#3399ff";
-    this.wfCtx.fillRect(WF_WIDTH - 2, 0, 2, WF_HEIGHT);
+    for (let k = 0; k < 2; k++) {
+      const col = this.wfWriteCol;
+      this.wfDbBuffer.fill(-140, col * WF_HEIGHT, (col + 1) * WF_HEIGHT);
+      this.wfCtx.fillRect(col, 0, 1, WF_HEIGHT);
+      this.wfWriteCol = (col + 1) % WF_WIDTH;
+    }
   }
 
   _accumulateWaterfallBins(freqArr) {
@@ -958,8 +1037,8 @@ class SpectralProbe {
       this.wfColRaw[y] = maxDb;
     }
 
-    this.wfDbBuffer.copyWithin(0, WF_HEIGHT);
-    const newestColOffset = (WF_WIDTH - 1) * WF_HEIGHT;
+    const writeCol = this.wfWriteCol;
+    const newestColOffset = writeCol * WF_HEIGHT;
 
     for (let y = 0; y < WF_HEIGHT; y++) {
       let db = this.wfColRaw[y];
@@ -976,8 +1055,8 @@ class SpectralProbe {
       data[p + 3] = 255;
     }
 
-    this.wfCtx.drawImage(this.wfCanvas, -1, 0);
-    this.wfCtx.putImageData(this.wfColImg, WF_WIDTH - 1, 0);
+    this.wfCtx.putImageData(this.wfColImg, writeCol, 0);
+    this.wfWriteCol = (writeCol + 1) % WF_WIDTH;
     this.wfHasData = true;
   }
 
@@ -998,7 +1077,10 @@ class SpectralProbe {
 
   resetMaxHoldOnly() {
     if (this.analyser) {
-      this.maxHold = new Float32Array(this.analyser.frequencyBinCount).fill(-140);
+      const bins = this.analyser.frequencyBinCount;
+      this.maxHold = new Float32Array(bins).fill(-140);
+      this.avgAccum = new Float64Array(bins);
+      this.avgSpec = new Float32Array(bins).fill(-140);
     }
     this.totalFrames = 0;
     this.activeFrames = 0;
@@ -1153,7 +1235,10 @@ class SpectralProbe {
   runAnalysisTick() {
     if (this.isFullScan) return;
     if (this.isRemote) {
-      this.updateTextUi();
+      this._uiTickCounter += 1;
+      if (this._uiTickCounter % LOCAL_CUTOFF_EVERY_N_TICKS === 0 || this._uiTickCounter <= 2) {
+        this.updateTextUi();
+      }
       return;
     }
     if (!this.analyser || !this.freqData || !this.maxHold) return;
@@ -1181,22 +1266,44 @@ class SpectralProbe {
     if (frameMidPeak > -64) {
       this.activeFrames += 1;
       for (let i = 0; i < this.freqData.length; i++) {
-        if (this.freqData[i] > this.maxHold[i]) {
-          this.maxHold[i] = this.freqData[i];
+        const raw = this.freqData[i];
+        const val = raw > -140 ? raw : -140;
+        if (val > this.maxHold[i]) {
+          this.maxHold[i] = val;
+        }
+        if (this.avgAccum) {
+          this.avgAccum[i] += val;
         }
       }
     }
 
     this.activeSeconds = Number(((this.activeFrames * ANALYSIS_MS) / 1000).toFixed(1));
-    const { cutoffHz, isBrickwall } = detectCutoffHz(this.maxHold, this.sampleRate, this.fftSize);
-    this.cutoffHz = cutoffHz;
-    this.isBrickwall = isBrickwall;
-    this.drmSilentWarning =
-      this.totalFrames * ANALYSIS_MS > 3000 &&
-      this.activeFrames === 0 &&
-      this.overallMaxDb < -95;
+    const shouldRefresh =
+      this.totalFrames % LOCAL_CUTOFF_EVERY_N_TICKS === 0 ||
+      this.cutoffHz === null ||
+      this.totalFrames <= 2;
 
-    this.updateTextUi();
+    if (shouldRefresh) {
+      if (this.avgSpec && this.avgAccum && this.activeFrames > 0) {
+        const invFrames = 1 / this.activeFrames;
+        for (let i = 0; i < this.avgSpec.length; i++) {
+          this.avgSpec[i] = this.avgAccum[i] * invFrames;
+        }
+      }
+      const { cutoffHz, isBrickwall } = detectCutoffHz(
+        this.maxHold,
+        this.sampleRate,
+        this.fftSize,
+        this.activeFrames > 0 ? this.avgSpec : null
+      );
+      this.cutoffHz = cutoffHz;
+      this.isBrickwall = isBrickwall;
+      this.drmSilentWarning =
+        this.totalFrames * ANALYSIS_MS > 3000 &&
+        this.activeFrames === 0 &&
+        this.overallMaxDb < -95;
+      this.updateTextUi();
+    }
   }
 
   stepSmoothing(targetLive, targetMax, dt) {
@@ -1376,12 +1483,15 @@ class SpectralProbe {
       const slotW = plotW / count;
       const gap = isLog ? 1.8 : 1.2;
 
-      const barGrad = ctx.createLinearGradient(0, 0, 0, plotH);
-      barGrad.addColorStop(0, "#a8bccf");
-      barGrad.addColorStop(0.6, "#889db2");
-      barGrad.addColorStop(1, "#6b7e91");
+      if (!this._barGrad || this._barGradH !== plotH) {
+        this._barGrad = ctx.createLinearGradient(0, 0, 0, plotH);
+        this._barGrad.addColorStop(0, "#a8bccf");
+        this._barGrad.addColorStop(0.6, "#889db2");
+        this._barGrad.addColorStop(1, "#6b7e91");
+        this._barGradH = plotH;
+      }
 
-      ctx.fillStyle = barGrad;
+      ctx.fillStyle = this._barGrad;
       for (let i = 0; i < count; i++) {
         const y = dbToY(this.smoothLive[i]);
         const barH = plotH - y;
@@ -1598,7 +1708,39 @@ class SpectralProbe {
 
     ctx.save();
     ctx.imageSmoothingEnabled = false;
-    ctx.drawImage(this.wfCanvas, padLeft, padTop, plotW, plotH);
+    if (this.wfWriteCol === 0) {
+      ctx.drawImage(this.wfCanvas, 0, 0, WF_WIDTH, WF_HEIGHT, padLeft, padTop, plotW, plotH);
+    } else {
+      const leftCols = WF_WIDTH - this.wfWriteCol;
+      const leftPx = Math.round((leftCols / WF_WIDTH) * plotW);
+      const rightPx = plotW - leftPx;
+      if (leftPx > 0) {
+        ctx.drawImage(
+          this.wfCanvas,
+          this.wfWriteCol,
+          0,
+          leftCols,
+          WF_HEIGHT,
+          padLeft,
+          padTop,
+          leftPx,
+          plotH
+        );
+      }
+      if (rightPx > 0) {
+        ctx.drawImage(
+          this.wfCanvas,
+          0,
+          0,
+          this.wfWriteCol,
+          WF_HEIGHT,
+          padLeft + leftPx,
+          padTop,
+          rightPx,
+          plotH
+        );
+      }
+    }
     ctx.restore();
 
     ctx.strokeStyle = "#333333";
@@ -1727,12 +1869,16 @@ class SpectralProbe {
     const paletteObj = WF_PALETTES[this.wfPaletteName] || WF_PALETTES.inferno;
     const legendX = padLeft + plotW + 8;
     const legendW = 8;
-    const legendGrad = ctx.createLinearGradient(0, padTop, 0, padTop + plotH);
-    for (const [stop, color] of paletteObj.legend) {
-      legendGrad.addColorStop(stop, color);
+    const legendKey = `${this.wfPaletteName}:${padTop}:${plotH}`;
+    if (!this._legendGrad || this._legendKey !== legendKey) {
+      this._legendGrad = ctx.createLinearGradient(0, padTop, 0, padTop + plotH);
+      for (const [stop, color] of paletteObj.legend) {
+        this._legendGrad.addColorStop(stop, color);
+      }
+      this._legendKey = legendKey;
     }
 
-    ctx.fillStyle = legendGrad;
+    ctx.fillStyle = this._legendGrad;
     ctx.fillRect(legendX, padTop, legendW, plotH);
     ctx.strokeStyle = "#363636";
     ctx.strokeRect(legendX + 0.5, padTop + 0.5, legendW - 1, plotH - 1);
@@ -1777,7 +1923,8 @@ class SpectralProbe {
         timeStr = timeAgo < 0.05 ? "0.0s" : `-${timeAgo.toFixed(1)}s`;
       }
 
-      const col = Math.max(0, Math.min(WF_WIDTH - 1, Math.floor(this.wfHover.normX * WF_WIDTH)));
+      const visCol = Math.max(0, Math.min(WF_WIDTH - 1, Math.floor(this.wfHover.normX * WF_WIDTH)));
+      const col = (this.wfWriteCol + visCol) % WF_WIDTH;
       const row = Math.max(0, Math.min(WF_HEIGHT - 1, Math.floor(this.wfHover.normY * WF_HEIGHT)));
       const dbVal = this.wfDbBuffer[col * WF_HEIGHT + row];
       const dbStr = this.wfHasData && dbVal > -135 ? `${dbVal.toFixed(1)} dB` : "-∞ dB";
@@ -1923,6 +2070,20 @@ class SpectralProbe {
   }
 
   destroy() {
+    if (canvasResizeObserver) {
+      if (this.barCanvas) {
+        this.barCanvas._probeRef = null;
+        canvasResizeObserver.unobserve(this.barCanvas);
+      }
+      if (this.meterCanvas) {
+        this.meterCanvas._probeRef = null;
+        canvasResizeObserver.unobserve(this.meterCanvas);
+      }
+      if (this.wfViewCanvas) {
+        this.wfViewCanvas._probeRef = null;
+        canvasResizeObserver.unobserve(this.wfViewCanvas);
+      }
+    }
     if (this.wfViewCanvas) {
       this.wfViewCanvas.removeEventListener("mousemove", this._onWfMouseMove);
       this.wfViewCanvas.removeEventListener("mouseleave", this._onWfMouseLeave);
@@ -2109,36 +2270,30 @@ async function addTabForFft(preLinkTabId = null) {
     stereoBus.channelInterpretation = "speakers";
     sourceNode.connect(stereoBus);
 
+    // Scale time-domain window for Hi-Res sample rates (96 kHz -> 8192 = 85.3 ms > 50 ms tick)
+    const timeFftSize = sharedAudioCtx.sampleRate > 50000 ? 8192 : TIME_FFT_SIZE;
+
     // Stereo L/R splitter
     const splitter = sharedAudioCtx.createChannelSplitter(2);
     const analyserL = sharedAudioCtx.createAnalyser();
     const analyserR = sharedAudioCtx.createAnalyser();
-    analyserL.fftSize = TIME_FFT_SIZE;
-    analyserR.fftSize = TIME_FFT_SIZE;
+    analyserL.fftSize = timeFftSize;
+    analyserR.fftSize = timeFftSize;
     stereoBus.connect(splitter);
     splitter.connect(analyserL, 0);
     splitter.connect(analyserR, 1);
 
-    // ITU-R BS.1770-4 / EBU R128 K-Weighting chain
-    const kShelf = sharedAudioCtx.createBiquadFilter();
-    kShelf.type = "highshelf";
-    kShelf.frequency.value = 1681.974;
-    kShelf.gain.value = 3.9998;
-
-    const kHighpass = sharedAudioCtx.createBiquadFilter();
-    kHighpass.type = "highpass";
-    kHighpass.frequency.value = 38.135;
-    kHighpass.Q.value = 0.5003;
+    // Exact ITU-R BS.1770-4 / EBU R128 K-Weighting chain (IIRFilterNode matching Full Scan)
+    const kChain = AA.createKWeightingNodes(sharedAudioCtx);
 
     const kSplitter = sharedAudioCtx.createChannelSplitter(2);
     const kAnalyserL = sharedAudioCtx.createAnalyser();
     const kAnalyserR = sharedAudioCtx.createAnalyser();
-    kAnalyserL.fftSize = TIME_FFT_SIZE;
-    kAnalyserR.fftSize = TIME_FFT_SIZE;
+    kAnalyserL.fftSize = timeFftSize;
+    kAnalyserR.fftSize = timeFftSize;
 
-    stereoBus.connect(kShelf);
-    kShelf.connect(kHighpass);
-    kHighpass.connect(kSplitter);
+    stereoBus.connect(kChain.input);
+    kChain.output.connect(kSplitter);
     kSplitter.connect(kAnalyserL, 0);
     kSplitter.connect(kAnalyserR, 1);
 
@@ -2160,8 +2315,7 @@ async function addTabForFft(preLinkTabId = null) {
         splitter,
         analyserL,
         analyserR,
-        kShelf,
-        kHighpass,
+        ...kChain.nodes,
         kSplitter,
         kAnalyserL,
         kAnalyserR,
@@ -2172,6 +2326,7 @@ async function addTabForFft(preLinkTabId = null) {
       kAnalyserL,
       kAnalyserR,
       fftSize: initialFftSize,
+      timeFftSize,
       sampleRate: sharedAudioCtx.sampleRate,
     });
 
@@ -2723,8 +2878,29 @@ window.addEventListener("drop", (e) => {
   }
 });
 
+let uiStreamPort = null;
+let uiReconnectTimer = null;
+function connectUiStreamPort() {
+  if (uiStreamPort) return;
+  try {
+    uiStreamPort = chrome.runtime.connect({ name: "abp_ui_stream" });
+    uiStreamPort.onDisconnect.addListener(() => {
+      uiStreamPort = null;
+      // Reconnect cleanly if background service worker went idle and restarted
+      if (uiReconnectTimer) clearTimeout(uiReconnectTimer);
+      uiReconnectTimer = setTimeout(() => {
+        uiReconnectTimer = null;
+        connectUiStreamPort();
+      }, 600);
+    });
+  } catch {
+    uiStreamPort = null;
+  }
+}
+
 // Initialize with persisted user preferences
 async function initDashboard() {
+  connectUiStreamPort();
   userPrefs = await AA.loadPrefs();
   onlyAudible = Boolean(userPrefs.onlyAudible);
   const chk = document.getElementById("chkOnlyAudible");
