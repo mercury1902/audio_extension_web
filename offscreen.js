@@ -312,15 +312,35 @@ async function startCapture(tabId, streamId, requestedFftSize) {
   stopCapture();
   currentFftSize = AA.sanitizeFftSize(requestedFftSize || currentFftSize);
 
-  mediaStream = await navigator.mediaDevices.getUserMedia({
-    audio: {
-      mandatory: {
-        chromeMediaSource: "tab",
-        chromeMediaSourceId: streamId,
+  // Request raw uncolored tab audio (disable any WebRTC echo/AGC/noise/HPF processing)
+  try {
+    mediaStream = await navigator.mediaDevices.getUserMedia({
+      audio: {
+        mandatory: {
+          chromeMediaSource: "tab",
+          chromeMediaSourceId: streamId,
+        },
+        optional: [
+          { googEchoCancellation: false },
+          { googAutoGainControl: false },
+          { googNoiseSuppression: false },
+          { googHighpassFilter: false },
+          { googTypingNoiseDetection: false },
+        ],
       },
-    },
-    video: false,
-  });
+      video: false,
+    });
+  } catch {
+    mediaStream = await navigator.mediaDevices.getUserMedia({
+      audio: {
+        mandatory: {
+          chromeMediaSource: "tab",
+          chromeMediaSourceId: streamId,
+        },
+      },
+      video: false,
+    });
+  }
 
   audioCtx = new AudioContext();
   sampleRate = audioCtx.sampleRate;
@@ -333,12 +353,19 @@ async function startCapture(tabId, streamId, requestedFftSize) {
   source.connect(analyser);
   source.connect(audioCtx.destination);
 
+  // Explicit 2-channel upmix bus ensures Mono streams populate both L & R (Φ = +1.00)
+  const stereoBus = audioCtx.createGain();
+  stereoBus.channelCount = 2;
+  stereoBus.channelCountMode = "explicit";
+  stereoBus.channelInterpretation = "speakers";
+  source.connect(stereoBus);
+
   const splitter = audioCtx.createChannelSplitter(2);
   analyserL = audioCtx.createAnalyser();
   analyserR = audioCtx.createAnalyser();
   analyserL.fftSize = TIME_FFT_SIZE;
   analyserR.fftSize = TIME_FFT_SIZE;
-  source.connect(splitter);
+  stereoBus.connect(splitter);
   splitter.connect(analyserL, 0);
   splitter.connect(analyserR, 1);
 
@@ -359,7 +386,7 @@ async function startCapture(tabId, streamId, requestedFftSize) {
   kAnalyserL.fftSize = TIME_FFT_SIZE;
   kAnalyserR.fftSize = TIME_FFT_SIZE;
 
-  source.connect(kShelf);
+  stereoBus.connect(kShelf);
   kShelf.connect(kHighpass);
   kHighpass.connect(kSplitter);
   kSplitter.connect(kAnalyserL, 0);

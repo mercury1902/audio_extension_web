@@ -1,6 +1,7 @@
 const AA = globalThis.AudioAnalyzer;
 
 let cachedTabs = [];
+let userPrefs = { ...AA.DEFAULT_PREFS };
 let onlyAudible = false;
 let dragDepth = 0;
 
@@ -15,32 +16,8 @@ let rafId = null;
 let lastRenderTs = 0;
 let analysisTimer = null;
 
-const DEFAULT_FFT_SIZE = 4096;
-const VALID_FFT_SIZES = new Set([512, 1024, 2048, 4096, 8192, 16384]);
+const DEFAULT_FFT_SIZE = AA.DEFAULT_FFT_SIZE;
 const TIME_FFT_SIZE = 2048;
-
-function sanitizeFftSize(val) {
-  const n = Number(val);
-  return VALID_FFT_SIZES.has(n) ? n : DEFAULT_FFT_SIZE;
-}
-
-function resampleMaxHold(oldHold, oldFftSize, newBins, newFftSize) {
-  const next = new Float32Array(newBins).fill(-140);
-  if (!oldHold || !oldHold.length) return next;
-  const oldLen = oldHold.length;
-  const gainAdjust = newFftSize > oldFftSize ? 10 * Math.log10(oldFftSize / newFftSize) : 0;
-
-  for (let i = 0; i < newBins; i++) {
-    const start = Math.floor((i * oldLen) / newBins);
-    const end = Math.min(oldLen, Math.max(start + 1, Math.ceil(((i + 1) * oldLen) / newBins)));
-    let peak = -140;
-    for (let j = start; j < end; j++) {
-      if (oldHold[j] > peak) peak = oldHold[j];
-    }
-    next[i] = peak > -135 ? Math.max(-140, peak + gainAdjust) : -140;
-  }
-  return next;
-}
 const ANALYSIS_MS = 120;
 const DISPLAY_BINS = 112;
 
@@ -49,13 +26,7 @@ const MAX_DB = -15;
 const ATTACK_SPEED = 36;
 const DECAY_SPEED = 14;
 const PEAK_FALL_DB_PER_SEC = 26;
-const ABS_GATE_POWER = Math.pow(10, (-70 + 0.691) / 10);
-
-const ISO_31_BANDS = [
-  20, 25, 31.5, 40, 50, 63, 80, 100, 125, 160, 200, 250, 315, 400, 500, 630,
-  800, 1000, 1250, 1600, 2000, 2500, 3150, 4000, 5000, 6300, 8000, 10000,
-  12500, 16000, 20000,
-];
+const ISO_31_BANDS = AA.ISO_31_BANDS;
 const LOG_31_LABELS = [
   "20", "", "", "40", "50", "", "80", "100", "", "160", "200", "", "315", "400", "",
   "630", "800", "", "1.2k", "1.6k", "", "2.5k", "3.1k", "", "5k", "6.3k", "", "10k",
@@ -83,10 +54,7 @@ function formatDurationPrecise(sec) {
 }
 
 function formatBitDepthLabel(declared, effective, isZeroPadded) {
-  if (!declared) return "";
-  if (isZeroPadded && effective > 0) return `${effective}→${declared} PAD`;
-  if (effective > 0 && effective === declared) return `${effective}/${declared}-bit`;
-  return `${declared}-bit`;
+  return AA.formatBitDepthLabel(declared, effective, isZeroPadded);
 }
 
 function buildPaletteLut(stops) {
@@ -245,7 +213,7 @@ function isKnownLossyCodec(codec) {
 
 function isKnownLosslessCodec(codec) {
   const c = (codec || "").toUpperCase();
-  return c === "FLAC" || c === "WAV";
+  return c === "FLAC" || c === "WAV" || c === "ALAC" || c === "AIFF";
 }
 
 function syncCanvasDpr(canvasEl, context, fallbackW, fallbackH) {
@@ -262,168 +230,13 @@ function syncCanvasDpr(canvasEl, context, fallbackW, fallbackH) {
   return { w: cssW, h: cssH };
 }
 
-function percentile(arr, p) {
-  if (!arr.length) return -140;
-  const sorted = arr.slice().sort((a, b) => a - b);
-  const idx = Math.min(sorted.length - 1, Math.floor(sorted.length * p));
-  return sorted[idx];
-}
-
-function estimateTruePeakAbs(buf) {
-  let peak = 0;
-  const n = buf.length;
-  for (let i = 0; i < n; i++) {
-    const a = buf[i] < 0 ? -buf[i] : buf[i];
-    if (a > peak) peak = a;
-  }
-  if (peak < 0.25 || n < 4) return peak;
-
-  const checkFloor = Math.max(0.25, peak * 0.72);
-  for (let i = 1; i < n - 2; i++) {
-    const y1 = buf[i];
-    const y2 = buf[i + 1];
-    if ((y1 < 0 ? -y1 : y1) < checkFloor && (y2 < 0 ? -y2 : y2) < checkFloor) continue;
-
-    const y0 = buf[i - 1];
-    const y3 = buf[i + 2];
-    const c0 = 2 * y1;
-    const c1 = -y0 + y2;
-    const c2 = 2 * y0 - 5 * y1 + 4 * y2 - y3;
-    const c3 = -y0 + 3 * y1 - 3 * y2 + y3;
-
-    const p25 = Math.abs(0.5 * (c0 + c1 * 0.25 + c2 * 0.0625 + c3 * 0.015625));
-    const p50 = Math.abs(0.5 * (c0 + c1 * 0.5 + c2 * 0.25 + c3 * 0.125));
-    const p75 = Math.abs(0.5 * (c0 + c1 * 0.75 + c2 * 0.5625 + c3 * 0.421875));
-    if (p25 > peak) peak = p25;
-    if (p50 > peak) peak = p50;
-    if (p75 > peak) peak = p75;
-  }
-  return peak;
-}
-
-function computeGatedIntegratedLufs(blocks) {
-  if (!blocks.length) return null;
-  let sumAbs = 0;
-  let countAbs = 0;
-  for (let i = 0; i < blocks.length; i++) {
-    if (blocks[i] > ABS_GATE_POWER) {
-      sumAbs += blocks[i];
-      countAbs += 1;
-    }
-  }
-  if (countAbs === 0) return null;
-
-  const relGatePower = (sumAbs / countAbs) * 0.1;
-  let sumRel = 0;
-  let countRel = 0;
-  for (let i = 0; i < blocks.length; i++) {
-    if (blocks[i] > relGatePower) {
-      sumRel += blocks[i];
-      countRel += 1;
-    }
-  }
-  if (countRel === 0) return null;
-  return -0.691 + 10 * Math.log10(sumRel / countRel);
-}
-
-function detectCutoffHz(holdArr, sr, fftSz = DEFAULT_FFT_SIZE) {
-  const binHz = sr / fftSz;
-  const nyquist = sr / 2;
-
-  const midStart = Math.min(holdArr.length - 1, Math.floor(2000 / binHz));
-  const midEnd = Math.min(holdArr.length - 1, Math.max(midStart, Math.floor(8000 / binHz)));
-  const midVals = [];
-  for (let i = midStart; i <= midEnd; i++) {
-    midVals.push(holdArr[i]);
-  }
-  const refDb = percentile(midVals, 0.8);
-  if (refDb < -72) return { cutoffHz: null, refDb, isBrickwall: false };
-
-  // Estimate ultrasonic noise floor using the lowest 10% of near-Nyquist bins
-  // and cap at -98 dB so genuine full-bandwidth 48kHz+ music never inflates the floor.
-  let noiseFloorDb = -104;
-  const nfLow = Math.max(nyquist - 1500, 22500);
-  if (nyquist >= 23500 && nfLow < nyquist - 50) {
-    const nfStart = Math.min(holdArr.length - 1, Math.floor(nfLow / binHz));
-    const nfEnd = Math.min(holdArr.length - 1, Math.max(nfStart, Math.floor((nyquist - 40) / binHz)));
-    const nfVals = [];
-    for (let i = nfStart; i <= nfEnd; i++) {
-      nfVals.push(holdArr[i]);
-    }
-    if (nfVals.length > 0) {
-      noiseFloorDb = Math.max(-118, Math.min(-98, percentile(nfVals, 0.1)));
-    }
-  }
-
-  const floorThreshold = noiseFloorDb + 5.0;
-  const threshold = Math.max(refDb - 64, floorThreshold);
-
-  const stepHz = Math.max(nyquist > 30000 ? 400 : 150, Math.ceil(binHz));
-  const bands = [];
-
-  for (let f = 8000; f <= nyquist - stepHz; f += stepHz) {
-    const bStart = Math.min(holdArr.length - 1, Math.floor(f / binHz));
-    const bEnd = Math.min(holdArr.length - 1, Math.max(bStart, Math.floor((f + stepHz) / binHz)));
-    const slice = [];
-    for (let i = bStart; i <= bEnd; i++) {
-      slice.push(holdArr[i]);
-    }
-    bands.push({ freq: f + stepHz / 2, db: percentile(slice, 0.8) });
-  }
-
-  for (let i = bands.length - 1; i >= 1; i--) {
-    if (bands[i].db > threshold && bands[i - 1].db > threshold) {
-      const cutoffHz = Math.round(bands[i].freq);
-      const belowIdx = Math.max(0, i - 3);
-      const aboveIdx = Math.min(bands.length - 1, i + 3);
-      const dropDb = bands[belowIdx].db - bands[aboveIdx].db;
-      const isBrickwall = dropDb >= 26;
-      return { cutoffHz, refDb, isBrickwall };
-    }
-  }
-
-  return { cutoffHz: 8000, refDb, isBrickwall: true };
-}
-
-function downsampleToArray(srcArr, outCount, reuseArr) {
-  const out = reuseArr && reuseArr.length === outCount ? reuseArr : new Float32Array(outCount);
-  const binCount = srcArr.length;
-  const step = binCount / outCount;
-
-  for (let i = 0; i < outCount; i++) {
-    const start = Math.floor(i * step);
-    const end = Math.min(binCount, Math.max(start + 1, Math.floor((i + 1) * step)));
-    let maxVal = -140;
-    for (let j = start; j < end; j++) {
-      if (srcArr[j] > maxVal) maxVal = srcArr[j];
-    }
-    out[i] = maxVal;
-  }
-  return out;
-}
-
-function computeLog31ToArray(srcArr, sr, fftSz, reuseArr) {
-  const n = ISO_31_BANDS.length;
-  const out = reuseArr && reuseArr.length === n ? reuseArr : new Float32Array(n);
-  const binHz = sr / fftSz;
-  const maxIdx = srcArr.length - 1;
-  const halfStep = Math.pow(2, 1 / 6);
-
-  for (let i = 0; i < n; i++) {
-    const fc = ISO_31_BANDS[i];
-    const fLow = fc / halfStep;
-    const fHigh = fc * halfStep;
-    const bStart = Math.max(1, Math.min(maxIdx, Math.floor(fLow / binHz)));
-    const bEnd = Math.max(bStart, Math.min(maxIdx, Math.ceil(fHigh / binHz)));
-
-    let maxVal = -140;
-    for (let b = bStart; b <= bEnd; b++) {
-      if (srcArr[b] > maxVal) maxVal = srcArr[b];
-    }
-    out[i] = maxVal;
-  }
-  return out;
-}
+// Delegated to shared AudioAnalyzer module (audio_analyzer.js)
+const sanitizeFftSize = AA.sanitizeFftSize;
+const resampleMaxHold = AA.resampleMaxHold;
+const estimateTruePeakAbs = AA.estimateTruePeakAbs;
+const detectCutoffHz = AA.detectCutoffHz;
+const downsampleToArray = AA.downsampleToArray;
+const computeLog31ToArray = AA.computeLog31ToArray;
 
 function updateBottomStatusBar() {
   const audibleCount = cachedTabs.filter((t) => t.audible).length;
@@ -450,11 +263,11 @@ class SpectralProbe {
     this.isRemote = Boolean(options.isRemote);
     this.isFullScan = Boolean(options.isFullScan);
     this.isDroppedFile = Boolean(options.isDroppedFile);
-    this.droppedArrayBuffer = options.droppedArrayBuffer || null;
+    this.droppedFile = options.droppedFile || null; // Lightweight File reference (avoids RAM bloat)
     this.fullScanData = options.fullScanData || null;
     this.rawLabel = options.rawLabel || "Tab audio";
     this.linkedTabId = options.linkedTabId ?? null;
-    this.spectrumScale = "lin";
+    this.spectrumScale = options.spectrumScale || userPrefs.spectrumScale || "lin";
 
     this.stream = options.stream || null;
     this.audioNodes = options.audioNodes || [];
@@ -463,7 +276,7 @@ class SpectralProbe {
     this.analyserR = options.analyserR || null;
     this.kAnalyserL = options.kAnalyserL || null;
     this.kAnalyserR = options.kAnalyserR || null;
-    this.fftSize = sanitizeFftSize(options.fftSize || DEFAULT_FFT_SIZE);
+    this.fftSize = sanitizeFftSize(options.fftSize || userPrefs.fftSize || DEFAULT_FFT_SIZE);
     this.sampleRate = options.sampleRate || 48000;
 
     if (this.analyser) {
@@ -543,8 +356,8 @@ class SpectralProbe {
     this.wfPendingBins = null;
     this.wfAccumSec = 0;
     this.wfHasData = false;
-    this.wfPaletteName = "inferno";
-    this.wfMinDb = -105;
+    this.wfPaletteName = options.wfPaletteName || userPrefs.wfPaletteName || "inferno";
+    this.wfMinDb = options.wfMinDb ?? userPrefs.wfMinDb ?? -105;
     this.wfHover = { active: false, normX: 0, normY: 0 };
 
     this.clearWaterfall();
@@ -589,6 +402,7 @@ class SpectralProbe {
               ? ""
               : `<select class="probe-link-select js-link-select" title="Link to a tab to display track name & cross-check Layer 1 bitrate"></select>`
           }
+          <button class="btn-ghost btn-sm js-probe-copy" title="Copy forensic audio spec summary to clipboard">Copy Spec</button>
           ${this.isFullScan ? "" : `<button class="btn-ghost btn-sm js-probe-reset">Reset</button>`}
           <button class="btn-danger btn-sm js-probe-stop">${this.isFullScan ? "Close" : "Stop"}</button>
         </div>
@@ -685,20 +499,35 @@ class SpectralProbe {
       });
     }
 
+    this.btnLin.classList.toggle("active", this.spectrumScale === "lin");
+    this.btnLog.classList.toggle("active", this.spectrumScale === "log");
     this.btnLin.addEventListener("click", () => this.setSpectrumScale("lin"));
     this.btnLog.addEventListener("click", () => this.setSpectrumScale("log"));
 
-    el.querySelector(".js-wf-palette").addEventListener("change", (e) => {
+    this.wfPaletteSelect = el.querySelector(".js-wf-palette");
+    this.wfPaletteSelect.value = this.wfPaletteName;
+    this.wfPaletteSelect.addEventListener("change", (e) => {
       this.wfPaletteName = e.target.value;
+      userPrefs.wfPaletteName = this.wfPaletteName;
+      AA.savePrefs({ wfPaletteName: this.wfPaletteName });
       this.repaintWaterfallFromDbBuffer();
       if (this.isFullScan) this.renderFullScanStatic();
     });
 
-    el.querySelector(".js-wf-floor").addEventListener("change", (e) => {
+    this.wfFloorSelect = el.querySelector(".js-wf-floor");
+    this.wfFloorSelect.value = String(this.wfMinDb);
+    this.wfFloorSelect.addEventListener("change", (e) => {
       this.wfMinDb = Number(e.target.value) || -105;
+      userPrefs.wfMinDb = this.wfMinDb;
+      AA.savePrefs({ wfMinDb: this.wfMinDb });
       this.repaintWaterfallFromDbBuffer();
       if (this.isFullScan) this.renderFullScanStatic();
     });
+
+    const copyBtn = el.querySelector(".js-probe-copy");
+    if (copyBtn) {
+      copyBtn.addEventListener("click", () => this.copySpecToClipboard(copyBtn));
+    }
 
     this._onWfMouseMove = (e) => {
       const rect = this.wfViewCanvas.getBoundingClientRect();
@@ -761,6 +590,8 @@ class SpectralProbe {
     const valid = sanitizeFftSize(newSize);
     const prevFftSize = this.fftSize;
     this.fftSize = valid;
+    userPrefs.fftSize = valid;
+    AA.savePrefs({ fftSize: valid });
     if (this.wfFftSelect) this.wfFftSelect.value = String(valid);
 
     if (this.isRemote) {
@@ -773,7 +604,7 @@ class SpectralProbe {
       return;
     }
 
-    if (this.isDroppedFile && this.droppedArrayBuffer) {
+    if (this.isDroppedFile && this.droppedFile) {
       rescanDroppedProbe(this, valid);
       return;
     }
@@ -831,9 +662,52 @@ class SpectralProbe {
     this.plrDb = resp.plrDb ?? null;
 
     this.wfTitleEl.textContent = `Full-Track Spectrogram (0:00 → ${formatDuration(resp.duration)})`;
+    this.updateHeaderTitle();
     this.loadFullScanWaterfall(resp.wfCols);
     this.updateTextUi();
     this.renderFullScanStatic();
+  }
+
+  async copySpecToClipboard(btnEl) {
+    const linkedTab = this.getLinkedTab();
+    const fs = this.fullScanData;
+    const t = linkedTab?.telemetry;
+    const text = AA.formatSpecSummary({
+      title: this.nameEl?.textContent || this.rawLabel,
+      codec: (fs?.codecVerified && fs.codec) || (this.isDroppedFile ? fs?.codec : t?.codec || fs?.codec) || "",
+      avgKbps: (this.isDroppedFile ? fs?.avgKbps : t?.avgKbps || fs?.avgKbps) || 0,
+      nativeBitDepth: fs?.nativeBitDepth || t?.nativeBitDepth || 0,
+      effectiveBitDepth: fs?.effectiveBitDepth || t?.effectiveBitDepth || 0,
+      isZeroPadded: Boolean(fs?.isZeroPadded || t?.isZeroPadded),
+      nativeSampleRate: fs?.nativeSampleRate || t?.nativeSampleRate || 0,
+      sampleRate: this.sampleRate,
+      vendor: fs?.nativeVendor || t?.nativeVendor || "",
+      cutoffHz: this.cutoffHz,
+      integratedLufs: this.integratedLufs,
+      shortTermLufs: this.isFullScan
+        ? (this.maxShortTermLufs ?? this.shortTermLufs)
+        : this.shortTermLufs,
+      isFullScan: this.isFullScan,
+      lraLu: this.lraLu,
+      plrDb: this.plrDb,
+      truePeakDbtp: this.truePeakDbtp,
+      maxTruePeakDbtp: this.maxTruePeakDbtp,
+      crestDb: this.crestDb,
+      phaseCorr: this.phaseCorr,
+      fftSize: this.fftSize,
+    });
+    try {
+      await navigator.clipboard.writeText(text);
+      if (btnEl) {
+        const prev = btnEl.textContent;
+        btnEl.textContent = "Copied!";
+        setTimeout(() => {
+          btnEl.textContent = prev;
+        }, 1400);
+      }
+    } catch {
+      // Clipboard access denied
+    }
   }
 
   loadFullScanWaterfall(wfCols) {
@@ -892,9 +766,11 @@ class SpectralProbe {
   }
 
   setSpectrumScale(scale) {
-    this.spectrumScale = scale;
-    this.btnLin.classList.toggle("active", scale === "lin");
-    this.btnLog.classList.toggle("active", scale === "log");
+    this.spectrumScale = scale === "log" ? "log" : "lin";
+    userPrefs.spectrumScale = this.spectrumScale;
+    AA.savePrefs({ spectrumScale: this.spectrumScale });
+    this.btnLin.classList.toggle("active", this.spectrumScale === "lin");
+    this.btnLog.classList.toggle("active", this.spectrumScale === "log");
     this.smoothLive = null;
     this.smoothMax = null;
     this.peakCaps = null;
@@ -961,16 +837,27 @@ class SpectralProbe {
 
   updateHeaderTitle() {
     const tab = this.getLinkedTab();
+    const fs = this.fullScanData;
+    const vorbisTitle = fs?.tagTitle
+      ? `${fs.tagTitle}${fs.tagArtist ? ` — ${fs.tagArtist}` : ""}`
+      : "";
+    const vendorSuffix = fs?.nativeVendor ? ` | Enc: ${fs.nativeVendor}` : "";
+    const albumSuffix = fs?.tagAlbum ? ` | Album: ${fs.tagAlbum}` : "";
+
     if (tab) {
-      const track = tab.telemetry?.trackTitle
-        ? `${tab.telemetry.trackTitle}${tab.telemetry.trackArtist ? ` — ${tab.telemetry.trackArtist}` : ""}`
-        : tab.title;
+      const track =
+        vorbisTitle ||
+        (tab.telemetry?.trackTitle
+          ? `${tab.telemetry.trackTitle}${tab.telemetry.trackArtist ? ` — ${tab.telemetry.trackArtist}` : ""}`
+          : tab.title);
       this.nameEl.textContent = track;
-      this.nameEl.title = `${tab.title}${tab.telemetry?.trackTitle ? ` (${track})` : ""}`;
+      const vTip = tab.telemetry?.nativeVendor ? ` | Enc: ${tab.telemetry.nativeVendor}` : vendorSuffix;
+      this.nameEl.title = `${tab.title}${vTip}${albumSuffix}`;
+    } else if (this.isFullScan) {
+      this.nameEl.textContent = vorbisTitle || this.rawLabel;
+      this.nameEl.title = `${this.rawLabel}${albumSuffix}${vendorSuffix}`;
     } else {
-      this.nameEl.textContent = this.isFullScan
-        ? `${this.rawLabel} (Offline Full Scan)`
-        : this.isRemote
+      this.nameEl.textContent = this.isRemote
         ? `Tab #${this.linkedTabId ?? "?"} (via Popup)`
         : `${this.rawLabel} (Probe #${this.seq})`;
       this.nameEl.title = this.nameEl.textContent;
@@ -1947,26 +1834,38 @@ class SpectralProbe {
 
     const linkedTab = this.getLinkedTab();
     const fs = this.fullScanData;
-    const layer1Codec = (this.isDroppedFile ? fs?.codec : linkedTab?.telemetry?.codec || fs?.codec) || "";
+    const layer1Codec =
+      (fs?.codecVerified && fs.codec) ||
+      (this.isDroppedFile ? fs?.codec : linkedTab?.telemetry?.codec || fs?.codec) ||
+      "";
     const reportedKbps = (this.isDroppedFile ? fs?.avgKbps : linkedTab?.telemetry?.avgKbps || fs?.avgKbps) || 0;
     const declBits = fs?.nativeBitDepth || linkedTab?.telemetry?.nativeBitDepth || 0;
     const effBits = fs?.effectiveBitDepth || linkedTab?.telemetry?.effectiveBitDepth || 0;
     const isZeroPadded = Boolean(fs?.isZeroPadded || linkedTab?.telemetry?.isZeroPadded);
 
+    const vendorStr = fs?.nativeVendor || linkedTab?.telemetry?.nativeVendor || "";
+    const shortEnc = vendorStr ? ` • ${AA.shortenVendor(vendorStr)}` : "";
     if (this.isDroppedFile && fs) {
       const ratePart = reportedKbps > 0 ? ` ${reportedKbps} kbps` : "";
       const bitLbl = formatBitDepthLabel(declBits, effBits, isZeroPadded);
       const bitsPart = bitLbl ? ` (${bitLbl})` : "";
       this.bitrateRefEl.innerHTML = `File: <strong>${esc(layer1Codec.toUpperCase())}${ratePart}${bitsPart}</strong>`;
+      this.bitrateRefEl.title = vendorStr ? `Encoder: ${vendorStr}` : "";
     } else if (linkedTab?.telemetry) {
       const ratePart = reportedKbps > 0 ? ` ${reportedKbps} kbps` : " LIVE";
       const bitLbl = formatBitDepthLabel(declBits, effBits, isZeroPadded);
       const bitsPart = bitLbl ? ` (${bitLbl})` : "";
       this.bitrateRefEl.innerHTML = `Layer 1: <strong>${esc(layer1Codec.toUpperCase())}${ratePart}${bitsPart}</strong>`;
+      this.bitrateRefEl.title = vendorStr ? `Encoder: ${vendorStr}` : "";
     } else if (linkedTab) {
       this.bitrateRefEl.innerHTML = `Layer 1: <strong>Unmeasured</strong>`;
+      this.bitrateRefEl.title = "";
     } else {
       this.bitrateRefEl.innerHTML = `Layer 1: <strong>Unlinked</strong>`;
+      this.bitrateRefEl.title = "";
+    }
+    if (vendorStr && this.srEl) {
+      this.srEl.title = `Encoder: ${vendorStr}${shortEnc ? "" : ""}`;
     }
 
     const box = this.verdictEl;
@@ -2045,7 +1944,7 @@ class SpectralProbe {
     this.analyserR = null;
     this.kAnalyserL = null;
     this.kAnalyserR = null;
-    this.droppedArrayBuffer = null;
+    this.droppedFile = null;
     if (this.el && this.el.parentNode) {
       this.el.remove();
     }
@@ -2196,11 +2095,19 @@ async function addTabForFft(preLinkTabId = null) {
       await sharedAudioCtx.resume();
     }
 
+    const initialFftSize = sanitizeFftSize(userPrefs.fftSize);
     const sourceNode = sharedAudioCtx.createMediaStreamSource(stream);
     const analyser = sharedAudioCtx.createAnalyser();
-    analyser.fftSize = DEFAULT_FFT_SIZE;
+    analyser.fftSize = initialFftSize;
     analyser.smoothingTimeConstant = 0.0;
     sourceNode.connect(analyser);
+
+    // Explicit 2-channel upmix bus so Mono streams feed both L & R channels cleanly
+    const stereoBus = sharedAudioCtx.createGain();
+    stereoBus.channelCount = 2;
+    stereoBus.channelCountMode = "explicit";
+    stereoBus.channelInterpretation = "speakers";
+    sourceNode.connect(stereoBus);
 
     // Stereo L/R splitter
     const splitter = sharedAudioCtx.createChannelSplitter(2);
@@ -2208,11 +2115,11 @@ async function addTabForFft(preLinkTabId = null) {
     const analyserR = sharedAudioCtx.createAnalyser();
     analyserL.fftSize = TIME_FFT_SIZE;
     analyserR.fftSize = TIME_FFT_SIZE;
-    sourceNode.connect(splitter);
+    stereoBus.connect(splitter);
     splitter.connect(analyserL, 0);
     splitter.connect(analyserR, 1);
 
-    // ITU-R BS.1770-4 K-Weighting chain
+    // ITU-R BS.1770-4 / EBU R128 K-Weighting chain
     const kShelf = sharedAudioCtx.createBiquadFilter();
     kShelf.type = "highshelf";
     kShelf.frequency.value = 1681.974;
@@ -2229,7 +2136,7 @@ async function addTabForFft(preLinkTabId = null) {
     kAnalyserL.fftSize = TIME_FFT_SIZE;
     kAnalyserR.fftSize = TIME_FFT_SIZE;
 
-    sourceNode.connect(kShelf);
+    stereoBus.connect(kShelf);
     kShelf.connect(kHighpass);
     kHighpass.connect(kSplitter);
     kSplitter.connect(kAnalyserL, 0);
@@ -2248,6 +2155,7 @@ async function addTabForFft(preLinkTabId = null) {
       stream,
       audioNodes: [
         sourceNode,
+        stereoBus,
         analyser,
         splitter,
         analyserL,
@@ -2263,7 +2171,7 @@ async function addTabForFft(preLinkTabId = null) {
       analyserR,
       kAnalyserL,
       kAnalyserR,
-      fftSize: DEFAULT_FFT_SIZE,
+      fftSize: initialFftSize,
       sampleRate: sharedAudioCtx.sampleRate,
     });
 
@@ -2288,7 +2196,7 @@ async function addTabForFft(preLinkTabId = null) {
   }
 }
 
-async function runFullTrackScanForTab(tabId, btnEl, requestedFftSize = DEFAULT_FFT_SIZE) {
+async function runFullTrackScanForTab(tabId, btnEl, requestedFftSize = userPrefs.fftSize) {
   const tab = cachedTabs.find((t) => t.tabId === tabId);
   if (!tab) return;
   const fileUrl =
@@ -2349,13 +2257,17 @@ async function runFullTrackScanForTab(tabId, btnEl, requestedFftSize = DEFAULT_F
 }
 
 async function rescanDroppedProbe(probe, fftSize) {
-  if (!probe || !probe.droppedArrayBuffer) return;
+  if (!probe || !probe.droppedFile) return;
   probe.verdictEl.className = "verdict";
-  probe.verdictEl.textContent = `Rescanning "${probe.rawLabel}" at FFT ${fftSize}-pt...`;
+  probe.verdictEl.textContent = `Rescanning "${probe.rawLabel}" (0% — Reading file)...`;
   try {
-    const resp = await AA.analyzeAudioArrayBuffer(probe.droppedArrayBuffer, {
-      fileName: probe.rawLabel,
+    const arrayBuffer = await probe.droppedFile.arrayBuffer();
+    const resp = await AA.analyzeAudioArrayBuffer(arrayBuffer, {
+      fileName: probe.droppedFile.name,
       fftSize,
+      onProgress: (pct, stage) => {
+        probe.verdictEl.textContent = `Rescanning "${probe.rawLabel}" (${pct}% — ${stage})...`;
+      },
     });
     if (!resp?.ok) throw new Error(resp?.error || "Offline rescan failed");
     probe.applyFullScanData(resp);
@@ -2372,33 +2284,48 @@ async function analyzeDroppedFiles(fileList) {
   for (const file of files) {
     const seq = nextProbeSeq++;
     const probeId = `drop_${seq}`;
+    const cleanTitle = file.name.replace(/\.[^.]+$/, "");
+    const targetFft = sanitizeFftSize(userPrefs.fftSize);
+
+    // Mount probe card immediately so Web Worker progress streams live without UI freeze
+    const probe = new SpectralProbe({
+      id: probeId,
+      seq,
+      isFullScan: true,
+      isDroppedFile: true,
+      droppedFile: file,
+      rawLabel: cleanTitle,
+      fftSize: targetFft,
+      sampleRate: 48000,
+    });
+    probe.verdictEl.className = "verdict";
+    probe.verdictEl.textContent = `Analyzing "${file.name}" (0% — Reading file)...`;
+
+    probes.set(probeId, probe);
+    document.getElementById("probesStack").prepend(probe.el);
+    updateProbesLayoutState();
+    probe.el.scrollIntoView({ behavior: "smooth", block: "nearest" });
+
     try {
       const arrayBuffer = await file.arrayBuffer();
       const resp = await AA.analyzeAudioArrayBuffer(arrayBuffer, {
         fileName: file.name,
-        fftSize: DEFAULT_FFT_SIZE,
+        fftSize: targetFft,
+        onProgress: (pct, stage) => {
+          if (probes.has(probeId)) {
+            probe.verdictEl.textContent = `Analyzing "${file.name}" (${pct}% — ${stage})...`;
+          }
+        },
       });
       if (!resp?.ok) throw new Error(resp?.error || "Failed to decode audio file");
-
-      const cleanTitle = file.name.replace(/\.[^.]+$/, "");
-      const probe = new SpectralProbe({
-        id: probeId,
-        seq,
-        isFullScan: true,
-        isDroppedFile: true,
-        droppedArrayBuffer: arrayBuffer,
-        rawLabel: cleanTitle,
-        fftSize: resp.fftSize || DEFAULT_FFT_SIZE,
-        sampleRate: resp.sampleRate || 48000,
-        fullScanData: resp,
-      });
-
-      probes.set(probeId, probe);
-      document.getElementById("probesStack").prepend(probe.el);
-      updateProbesLayoutState();
-      probe.el.scrollIntoView({ behavior: "smooth", block: "nearest" });
+      if (probes.has(probeId)) {
+        probe.applyFullScanData(resp);
+      }
     } catch (err) {
-      alert(`Could not analyze "${file.name}": ${err?.message || err}`);
+      if (probes.has(probeId)) {
+        probe.verdictEl.className = "verdict fake";
+        probe.verdictEl.textContent = `Could not analyze "${file.name}": ${err?.message || err}`;
+      }
     }
   }
 }
@@ -2630,8 +2557,10 @@ function renderTabs(tabs) {
         t.lastChunkBytes > 0
           ? `${(t.lastChunkBytes / 1024).toFixed(1)} KB / ${t.lastDeltaSec}s (#${t.chunkCount})`
           : `${t.lastDeltaSec}s (#${t.chunkCount})`;
-      entry.mimeEl.textContent = `${t.mimeType} | ${sizePart}`;
-      entry.mimeEl.title = t.nativeMd5 ? `${t.mimeType} | MD5 ${t.nativeMd5}` : t.mimeType;
+      const encPart = t.nativeVendor ? ` | Enc: ${AA.shortenVendor(t.nativeVendor)}` : "";
+      entry.mimeEl.textContent = `${t.mimeType} | ${sizePart}${encPart}`;
+      entry.mimeEl.title =
+        `${t.mimeType}${t.nativeVendor ? ` | Enc: ${t.nativeVendor}` : ""}${t.nativeMd5 ? ` | MD5 ${t.nativeMd5}` : ""}`;
 
       entry.chart.update(t);
     } else {
@@ -2673,6 +2602,8 @@ document.getElementById("btnRefresh").addEventListener("click", refreshTabs);
 
 document.getElementById("chkOnlyAudible").addEventListener("change", (e) => {
   onlyAudible = e.target.checked;
+  userPrefs.onlyAudible = onlyAudible;
+  AA.savePrefs({ onlyAudible });
   renderTabs(cachedTabs);
 });
 
@@ -2792,6 +2723,14 @@ window.addEventListener("drop", (e) => {
   }
 });
 
-// Initialize
-updateProbesLayoutState();
-refreshTabs();
+// Initialize with persisted user preferences
+async function initDashboard() {
+  userPrefs = await AA.loadPrefs();
+  onlyAudible = Boolean(userPrefs.onlyAudible);
+  const chk = document.getElementById("chkOnlyAudible");
+  if (chk) chk.checked = onlyAudible;
+  updateProbesLayoutState();
+  refreshTabs();
+}
+
+initDashboard();

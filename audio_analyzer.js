@@ -11,9 +11,58 @@
     12500, 16000, 20000,
   ];
 
+  const PREFS_STORAGE_KEY = "abp_user_prefs_v1";
+  const DEFAULT_PREFS = {
+    fftSize: DEFAULT_FFT_SIZE,
+    wfPaletteName: "inferno",
+    wfMinDb: -105,
+    spectrumScale: "lin",
+    onlyAudible: false,
+  };
+
+  const VALID_PALETTES = new Set(["inferno", "foobar", "spek", "viridis", "mono"]);
+  const VALID_FLOORS = new Set([-90, -105, -120]);
+  const utf8Decoder = typeof TextDecoder !== "undefined" ? new TextDecoder("utf-8") : null;
+
   function sanitizeFftSize(val) {
     const n = Number(val);
     return VALID_FFT_SIZES.has(n) ? n : DEFAULT_FFT_SIZE;
+  }
+
+  function sanitizePrefs(raw) {
+    const src = raw && typeof raw === "object" ? raw : {};
+    return {
+      fftSize: sanitizeFftSize(src.fftSize),
+      wfPaletteName: VALID_PALETTES.has(src.wfPaletteName) ? src.wfPaletteName : "inferno",
+      wfMinDb: VALID_FLOORS.has(Number(src.wfMinDb)) ? Number(src.wfMinDb) : -105,
+      spectrumScale: src.spectrumScale === "log" ? "log" : "lin",
+      onlyAudible: Boolean(src.onlyAudible),
+    };
+  }
+
+  async function loadPrefs() {
+    try {
+      if (typeof chrome !== "undefined" && chrome.storage?.local) {
+        const res = await chrome.storage.local.get(PREFS_STORAGE_KEY);
+        return sanitizePrefs(res?.[PREFS_STORAGE_KEY]);
+      }
+    } catch {
+      // Ignore storage read failures
+    }
+    return { ...DEFAULT_PREFS };
+  }
+
+  function savePrefs(partial) {
+    try {
+      if (typeof chrome !== "undefined" && chrome.storage?.local) {
+        chrome.storage.local.get(PREFS_STORAGE_KEY, (res) => {
+          const merged = sanitizePrefs({ ...(res?.[PREFS_STORAGE_KEY] || {}), ...partial });
+          chrome.storage.local.set({ [PREFS_STORAGE_KEY]: merged });
+        });
+      }
+    } catch {
+      // Ignore storage write failures
+    }
   }
 
   function percentile(arr, p) {
@@ -22,6 +71,8 @@
     const idx = Math.min(sorted.length - 1, Math.max(0, Math.floor(sorted.length * p)));
     return sorted[idx];
   }
+
+  const latin1Decoder = typeof TextDecoder !== "undefined" ? new TextDecoder("iso-8859-1") : null;
 
   function countTrailingZeros32(mask) {
     if (!mask) return 32;
@@ -42,17 +93,148 @@
     return out;
   }
 
+  function readUtf8(view, offset, len) {
+    const safeLen = Math.max(0, Math.min(len, view.byteLength - offset));
+    if (safeLen <= 0) return "";
+    if (utf8Decoder) {
+      return utf8Decoder.decode(new Uint8Array(view.buffer, view.byteOffset + offset, safeLen));
+    }
+    return readAscii(view, offset, safeLen);
+  }
+
+  function readLatin1(view, offset, len) {
+    const safeLen = Math.max(0, Math.min(len, view.byteLength - offset));
+    if (safeLen <= 0) return "";
+    if (latin1Decoder) {
+      return latin1Decoder.decode(new Uint8Array(view.buffer, view.byteOffset + offset, safeLen));
+    }
+    return readAscii(view, offset, safeLen);
+  }
+
+  function readUtf16(view, offset, len, forceBe = false) {
+    const safeLen = Math.max(0, Math.min(len, view.byteLength - offset));
+    if (safeLen < 2) return "";
+    let pos = offset;
+    let end = offset + safeLen;
+    let littleEndian = !forceBe;
+    if (!forceBe && safeLen >= 2) {
+      const b0 = view.getUint8(pos);
+      const b1 = view.getUint8(pos + 1);
+      if (b0 === 0xff && b1 === 0xfe) {
+        littleEndian = true;
+        pos += 2;
+      } else if (b0 === 0xfe && b1 === 0xff) {
+        littleEndian = false;
+        pos += 2;
+      }
+    }
+    let out = "";
+    for (let i = pos; i + 1 < end; i += 2) {
+      const code = view.getUint16(i, littleEndian);
+      if (code === 0) break;
+      out += String.fromCharCode(code);
+    }
+    return out;
+  }
+
+  function findAscii(bytes, needle, start = 0, limit = bytes.length) {
+    const nLen = needle.length;
+    const end = Math.min(bytes.length, limit) - nLen;
+    if (nLen === 0 || end < start) return -1;
+    const first = needle.charCodeAt(0);
+    for (let i = start; i <= end; i++) {
+      if (bytes[i] !== first) continue;
+      let ok = true;
+      for (let j = 1; j < nLen; j++) {
+        if (bytes[i + j] !== needle.charCodeAt(j)) {
+          ok = false;
+          break;
+        }
+      }
+      if (ok) return i;
+    }
+    return -1;
+  }
+
+  function extractUrlExtension(rawUrl) {
+    if (!rawUrl) return "";
+    let path = String(rawUrl);
+    try {
+      path = new URL(rawUrl).pathname;
+    } catch {
+      path = path.split("?")[0].split("#")[0];
+    }
+    const base = path.split("/").pop() || "";
+    const dot = base.lastIndexOf(".");
+    if (dot <= 0) return "";
+    return base.slice(dot + 1).toLowerCase();
+  }
+
   function inferCodecFromName(name) {
-    const lower = String(name || "").toLowerCase();
-    if (lower.endsWith(".flac")) return "FLAC";
-    if (lower.endsWith(".wav") || lower.endsWith(".wave")) return "WAV";
-    if (lower.endsWith(".mp3")) return "MP3";
-    if (lower.endsWith(".opus")) return "Opus";
-    if (lower.endsWith(".ogg") || lower.endsWith(".oga")) return "Vorbis";
-    if (lower.endsWith(".m4a") || lower.endsWith(".aac") || lower.endsWith(".mp4")) return "AAC";
-    if (lower.endsWith(".webm")) return "Opus";
-    if (lower.endsWith(".aiff") || lower.endsWith(".aif")) return "AIFF";
+    const ext = extractUrlExtension(name);
+    if (ext === "flac") return "FLAC";
+    if (ext === "wav" || ext === "wave") return "WAV";
+    if (ext === "opus") return "Opus";
+    if (ext === "ogg" || ext === "oga") return "Vorbis";
+    if (ext === "webm" || ext === "weba") return "Opus";
+    if (ext === "mka") return "Audio";
+    if (ext === "mp3") return "MP3";
+    if (ext === "m4a" || ext === "aac") return "AAC";
+    if (ext === "alac") return "ALAC";
+    if (ext === "aiff" || ext === "aif" || ext === "aifc") return "AIFF";
+    if (ext === "m3u8") return "HLS";
     return "Audio";
+  }
+
+  function shortenVendor(vendor) {
+    const v = String(vendor || "").trim();
+    if (!v) return "";
+    return v.replace(/^reference\s+/i, "");
+  }
+
+  function parseVorbisCommentBlock(view, blockOffset, blockLen) {
+    const blockEnd = Math.min(view.byteLength, blockOffset + blockLen);
+    let pos = blockOffset;
+    if (pos + 4 > blockEnd) return null;
+
+    const vendorLen = view.getUint32(pos, true);
+    pos += 4;
+    if (vendorLen > blockEnd - pos) return null;
+    const vendor = readUtf8(view, pos, vendorLen).trim();
+    pos += vendorLen;
+
+    let tagTitle = "";
+    let tagArtist = "";
+    let tagAlbum = "";
+    let tagEncoder = "";
+
+    if (pos + 4 <= blockEnd) {
+      const count = Math.min(view.getUint32(pos, true), 512);
+      pos += 4;
+      for (let i = 0; i < count && pos + 4 <= blockEnd; i++) {
+        const entryLen = view.getUint32(pos, true);
+        pos += 4;
+        if (entryLen > blockEnd - pos) break;
+        const entry = readUtf8(view, pos, entryLen);
+        pos += entryLen;
+        const eqIdx = entry.indexOf("=");
+        if (eqIdx <= 0) continue;
+        const key = entry.slice(0, eqIdx).trim().toUpperCase();
+        const val = entry.slice(eqIdx + 1).trim();
+        if (!val) continue;
+        if (key === "TITLE" && !tagTitle) tagTitle = val;
+        else if ((key === "ARTIST" || key === "ALBUMARTIST") && !tagArtist) tagArtist = val;
+        else if (key === "ALBUM" && !tagAlbum) tagAlbum = val;
+        else if (key === "ENCODER" && !tagEncoder) tagEncoder = val;
+      }
+    }
+
+    return {
+      vendor: vendor || tagEncoder || "",
+      tagTitle,
+      tagArtist,
+      tagAlbum,
+    };
   }
 
   // Exact integer PCM zero-pad inspection for WAV data chunk (16 / 24 / 32-bit PCM)
@@ -99,27 +281,464 @@
     };
   }
 
-  // Pure JS Byte Parser for native FLAC STREAMINFO and WAV fmt + data headers
-  function parseAudioHeader(arrayBuffer, fileName = "") {
-    const fallbackCodec = inferCodecFromName(fileName);
-    if (!arrayBuffer || arrayBuffer.byteLength < 36) {
+  // Helper: Parse Ogg container pages (OpusHead + OpusTags, Vorbis, Ogg FLAC)
+  function parseOggHeader(view, empty) {
+    const packets = [];
+    let pos = 0;
+    let pagesRead = 0;
+
+    while (pos + 27 <= view.byteLength && pagesRead < 8 && packets.length < 3) {
+      if (readAscii(view, pos, 4) !== "OggS") break;
+      const segCount = view.getUint8(pos + 26);
+      if (pos + 27 + segCount > view.byteLength) break;
+
+      let dataPos = pos + 27 + segCount;
+      let curLen = 0;
+      let pktStart = dataPos;
+
+      for (let s = 0; s < segCount; s++) {
+        const lacing = view.getUint8(pos + 27 + s);
+        curLen += lacing;
+        if (lacing < 255) {
+          if (pktStart + curLen <= view.byteLength && curLen > 0) {
+            packets.push({ offset: pktStart, length: curLen });
+          }
+          pktStart += curLen;
+          curLen = 0;
+        }
+      }
+      if (curLen > 0 && pktStart + curLen <= view.byteLength) {
+        packets.push({ offset: pktStart, length: curLen });
+      }
+
+      let pagePayload = 0;
+      for (let s = 0; s < segCount; s++) pagePayload += view.getUint8(pos + 27 + s);
+      pos = pos + 27 + segCount + pagePayload;
+      pagesRead += 1;
+    }
+
+    if (!packets.length) return null;
+    const p0 = packets[0];
+
+    // Ogg Opus: "OpusHead"
+    if (p0.length >= 19 && readAscii(view, p0.offset, 8) === "OpusHead") {
+      const channels = view.getUint8(p0.offset + 9);
+      const origSr = view.getUint32(p0.offset + 12, true);
+      const out = {
+        ...empty,
+        codec: "Opus",
+        codecVerified: true,
+        container: "Ogg",
+        sampleRate: 48000,
+        origSampleRate: origSr > 0 ? origSr : 48000,
+        channels: channels > 0 ? channels : 2,
+      };
+      if (packets.length >= 2) {
+        const p1 = packets[1];
+        if (p1.length > 12 && readAscii(view, p1.offset, 8) === "OpusTags") {
+          const vc = parseVorbisCommentBlock(view, p1.offset + 8, p1.length - 8);
+          if (vc) {
+            out.vendor = vc.vendor;
+            out.tagTitle = vc.tagTitle;
+            out.tagArtist = vc.tagArtist;
+            out.tagAlbum = vc.tagAlbum;
+          }
+        }
+      }
+      return out;
+    }
+
+    // Ogg Vorbis: "\x01vorbis"
+    if (
+      p0.length >= 28 &&
+      view.getUint8(p0.offset) === 0x01 &&
+      readAscii(view, p0.offset + 1, 6) === "vorbis"
+    ) {
+      const channels = view.getUint8(p0.offset + 11);
+      const sampleRate = view.getUint32(p0.offset + 12, true);
+      const out = {
+        ...empty,
+        codec: "Vorbis",
+        codecVerified: true,
+        container: "Ogg",
+        sampleRate: sampleRate > 0 ? sampleRate : 0,
+        channels: channels > 0 ? channels : 2,
+      };
+      if (packets.length >= 2) {
+        const p1 = packets[1];
+        if (
+          p1.length > 11 &&
+          view.getUint8(p1.offset) === 0x03 &&
+          readAscii(view, p1.offset + 1, 6) === "vorbis"
+        ) {
+          const vc = parseVorbisCommentBlock(view, p1.offset + 7, p1.length - 7);
+          if (vc) {
+            out.vendor = vc.vendor;
+            out.tagTitle = vc.tagTitle;
+            out.tagArtist = vc.tagArtist;
+            out.tagAlbum = vc.tagAlbum;
+          }
+        }
+      }
+      return out;
+    }
+
+    // Ogg FLAC: "\x7fFLAC"
+    if (
+      p0.length >= 51 &&
+      view.getUint8(p0.offset) === 0x7f &&
+      readAscii(view, p0.offset + 1, 4) === "FLAC" &&
+      readAscii(view, p0.offset + 9, 4) === "fLaC"
+    ) {
+      const siOff = p0.offset + 17;
+      const b10 = view.getUint8(siOff + 10);
+      const b11 = view.getUint8(siOff + 11);
+      const b12 = view.getUint8(siOff + 12);
+      const b13 = view.getUint8(siOff + 13);
       return {
-        codec: fallbackCodec,
-        sampleRate: 0,
-        bitDepth: 0,
-        channels: 0,
-        md5: "",
-        effectiveBitDepth: 0,
-        isZeroPadded: false,
-        bitDepthSource: "",
+        ...empty,
+        codec: "FLAC",
+        codecVerified: true,
+        container: "Ogg",
+        sampleRate: (b10 << 12) | (b11 << 4) | (b12 >> 4),
+        channels: ((b12 >> 1) & 0x07) + 1,
+        bitDepth: (((b12 & 0x01) << 4) | (b13 >> 4)) + 1,
       };
     }
 
-    const view = new DataView(arrayBuffer);
+    return null;
+  }
 
-    // FLAC: "fLaC"
-    if (readAscii(view, 0, 4) === "fLaC") {
+  // Helper: Parse WebM / Matroska (EBML 0x1A45DFA3) CodecID + WritingApp
+  function parseEbmlHeader(view, bytes, empty) {
+    const scanLimit = Math.min(bytes.length, 65536);
+    const codecMap = [
+      ["A_OPUS", "Opus", 48000],
+      ["A_VORBIS", "Vorbis", 0],
+      ["A_FLAC", "FLAC", 0],
+      ["A_ALAC", "ALAC", 0],
+      ["A_AAC", "AAC", 0],
+      ["A_MPEG/L3", "MP3", 0],
+      ["A_AC3", "Dolby Digital", 0],
+      ["A_EAC3", "Dolby Digital+", 0],
+      ["A_PCM", "WAV", 0],
+    ];
+
+    let codec = "";
+    let sampleRate = 0;
+    for (const [idStr, name, defaultSr] of codecMap) {
+      if (findAscii(bytes, idStr, 0, scanLimit) !== -1) {
+        codec = name;
+        sampleRate = defaultSr;
+        break;
+      }
+    }
+    if (!codec) return null;
+
+    let vendor = "";
+    // Scan for EBML WritingApp (0x57 0x41) or MuxingApp (0x4D 0x80)
+    for (const [b0, b1] of [[0x57, 0x41], [0x4d, 0x80]]) {
+      for (let i = 4; i < scanLimit - 4; i++) {
+        if (bytes[i] === b0 && bytes[i + 1] === b1) {
+          const szByte = bytes[i + 2];
+          if ((szByte & 0x80) !== 0) {
+            const len = szByte & 0x7f;
+            if (len > 2 && len < 64 && i + 3 + len <= scanLimit) {
+              const cand = readUtf8(view, i + 3, len).replace(/\0/g, "").trim();
+              if (/^[\x20-\x7e]+$/.test(cand)) {
+                vendor = cand;
+                break;
+              }
+            }
+          }
+        }
+      }
+      if (vendor) break;
+    }
+
+    const isWebm = findAscii(bytes, "webm", 0, 64) !== -1;
+    return {
+      ...empty,
+      codec,
+      codecVerified: true,
+      container: isWebm ? "WebM" : "Matroska",
+      sampleRate,
+      vendor,
+    };
+  }
+
+  // Helper: Parse ISO BMFF / MP4 / M4A (ftyp -> moov/stsd + ilst metadata)
+  function parseMp4Header(view, bytes, empty) {
+    const out = { ...empty, container: "MP4" };
+    const limit = Math.min(view.byteLength, 262144);
+
+    // Search for stsd box inside header to inspect authoritative audio sample entry fourCC
+    const stsdIdx = findAscii(bytes, "stsd", 8, limit);
+    if (stsdIdx !== -1 && stsdIdx + 20 <= view.byteLength) {
+      const entryOff = stsdIdx + 12; // 4 ('stsd') + 4 (ver/flags) + 4 (entry count)
+      const entrySize = view.getUint32(entryOff, false);
+      const entryType = readAscii(view, entryOff + 4, 4);
+
+      if (entryType === "alac") {
+        out.codec = "ALAC";
+        out.codecVerified = true;
+        if (entryOff + 32 <= view.byteLength) {
+          out.channels = view.getUint16(entryOff + 24, false) || 2;
+          out.bitDepth = view.getUint16(entryOff + 26, false) || 16;
+          out.sampleRate = view.getUint16(entryOff + 32, false) || 0;
+        }
+        // Check inner 'alac' specific config atom (24 bytes payload: bitDepth at +5, ch at +9, sr at +20)
+        const innerAlac = findAscii(bytes, "alac", entryOff + 8, Math.min(limit, entryOff + entrySize));
+        if (innerAlac !== -1 && innerAlac + 32 <= view.byteLength) {
+          const cfgBitDepth = view.getUint8(innerAlac + 13);
+          const cfgCh = view.getUint8(innerAlac + 17);
+          const cfgSr = view.getUint32(innerAlac + 28, false);
+          if (cfgBitDepth === 16 || cfgBitDepth === 24 || cfgBitDepth === 32) out.bitDepth = cfgBitDepth;
+          if (cfgCh >= 1 && cfgCh <= 8) out.channels = cfgCh;
+          if (cfgSr >= 8000 && cfgSr <= 384000) out.sampleRate = cfgSr;
+        }
+      } else if (entryType === "fLaC") {
+        out.codec = "FLAC";
+        out.codecVerified = true;
+        const dfLa = findAscii(bytes, "dfLa", entryOff + 8, Math.min(limit, entryOff + entrySize));
+        if (dfLa !== -1 && dfLa + 46 <= view.byteLength) {
+          const siOff = dfLa + 12;
+          const b10 = view.getUint8(siOff + 10);
+          const b11 = view.getUint8(siOff + 11);
+          const b12 = view.getUint8(siOff + 12);
+          const b13 = view.getUint8(siOff + 13);
+          out.sampleRate = (b10 << 12) | (b11 << 4) | (b12 >> 4);
+          out.channels = ((b12 >> 1) & 0x07) + 1;
+          out.bitDepth = (((b12 & 0x01) << 4) | (b13 >> 4)) + 1;
+        }
+      } else if (entryType === "Opus") {
+        out.codec = "Opus";
+        out.codecVerified = true;
+        out.sampleRate = 48000;
+        if (entryOff + 26 <= view.byteLength) {
+          out.channels = view.getUint16(entryOff + 24, false) || 2;
+        }
+      } else if (entryType === "mp4a") {
+        out.codec = "AAC";
+        out.codecVerified = true;
+        if (entryOff + 34 <= view.byteLength) {
+          out.channels = view.getUint16(entryOff + 24, false) || 2;
+          out.sampleRate = view.getUint16(entryOff + 32, false) || 0;
+        }
+      } else if (entryType === "ec-3") {
+        out.codec = "Dolby Digital+";
+        out.codecVerified = true;
+      } else if (entryType === "ac-3") {
+        out.codec = "Dolby Digital";
+        out.codecVerified = true;
+      }
+    }
+
+    // Extract iTunes ilst atoms if present in header (Title, Artist, Album, Encoder)
+    const ilstIdx = findAscii(bytes, "ilst", 8, limit);
+    if (ilstIdx !== -1) {
+      const readIlstAtom = (tagBytes) => {
+        const end = Math.min(limit, ilstIdx + 32768);
+        for (let i = ilstIdx + 4; i < end - 20; i++) {
+          if (
+            bytes[i] === tagBytes[0] &&
+            bytes[i + 1] === tagBytes[1] &&
+            bytes[i + 2] === tagBytes[2] &&
+            bytes[i + 3] === tagBytes[3]
+          ) {
+            const dataIdx = findAscii(bytes, "data", i + 4, Math.min(end, i + 64));
+            if (dataIdx !== -1 && dataIdx >= 4 && dataIdx + 12 <= view.byteLength) {
+              const dataSize = view.getUint32(dataIdx - 4, false);
+              const strLen = dataSize - 16;
+              if (strLen > 0 && strLen < 512 && dataIdx + 12 + strLen <= view.byteLength) {
+                return readUtf8(view, dataIdx + 12, strLen).trim();
+              }
+            }
+          }
+        }
+        return "";
+      };
+
+      out.tagTitle = readIlstAtom([0xa9, 0x6e, 0x61, 0x6d]);  // ©nam
+      out.tagArtist = readIlstAtom([0xa9, 0x41, 0x52, 0x54]); // ©ART
+      out.tagAlbum = readIlstAtom([0xa9, 0x61, 0x6c, 0x62]);  // ©alb
+      out.vendor = readIlstAtom([0xa9, 0x74, 0x6f, 0x6f]);    // ©too
+    }
+
+    return out.codecVerified ? out : null;
+  }
+
+  // Helper: Parse ID3v2 + MPEG Audio Frame Header (MP3 / MP2) + LAME encoder
+  function parseMp3Header(view, bytes, empty) {
+    let offset = 0;
+    const out = { ...empty, container: "MP3" };
+    let hasId3 = false;
+
+    if (view.byteLength >= 10 && readAscii(view, 0, 3) === "ID3") {
+      hasId3 = true;
+      const verMajor = view.getUint8(3);
+      const tagSize =
+        ((view.getUint8(6) & 0x7f) << 21) |
+        ((view.getUint8(7) & 0x7f) << 14) |
+        ((view.getUint8(8) & 0x7f) << 7) |
+        (view.getUint8(9) & 0x7f);
+
+      // Parse ID3v2.3 / v2.4 text frames within available buffer
+      if (verMajor === 3 || verMajor === 4) {
+        let pos = 10;
+        const end = Math.min(view.byteLength, 10 + tagSize);
+        while (pos + 10 <= end) {
+          const frameId = readAscii(view, pos, 4);
+          if (!/^[A-Z0-9]{4}$/.test(frameId)) break;
+          const frameSize =
+            verMajor === 4
+              ? ((view.getUint8(pos + 4) & 0x7f) << 21) |
+                ((view.getUint8(pos + 5) & 0x7f) << 14) |
+                ((view.getUint8(pos + 6) & 0x7f) << 7) |
+                (view.getUint8(pos + 7) & 0x7f)
+              : view.getUint32(pos + 4, false);
+          pos += 10;
+          if (frameSize <= 0 || pos + frameSize > end) break;
+
+          if (frameId === "TIT2" || frameId === "TPE1" || frameId === "TALB" || frameId === "TSSE") {
+            const enc = view.getUint8(pos);
+            let txt = "";
+            if (enc === 0) txt = readLatin1(view, pos + 1, frameSize - 1);
+            else if (enc === 1) txt = readUtf16(view, pos + 1, frameSize - 1, false);
+            else if (enc === 2) txt = readUtf16(view, pos + 1, frameSize - 1, true);
+            else if (enc === 3) txt = readUtf8(view, pos + 1, frameSize - 1);
+            txt = txt.replace(/\0+$/g, "").trim();
+            if (txt) {
+              if (frameId === "TIT2" && !out.tagTitle) out.tagTitle = txt;
+              else if (frameId === "TPE1" && !out.tagArtist) out.tagArtist = txt;
+              else if (frameId === "TALB" && !out.tagAlbum) out.tagAlbum = txt;
+              else if (frameId === "TSSE" && !out.vendor) out.vendor = txt;
+            }
+          }
+          pos += frameSize;
+        }
+      }
+
+      offset = 10 + tagSize;
+      if (offset >= view.byteLength) {
+        // ID3v2 tag (often large album art) exceeded initial slice; still verified MP3 container
+        out.codec = "MP3";
+        out.codecVerified = true;
+        return out;
+      }
+    }
+
+    // Locate MPEG Audio frame sync (11 set bits: 0xFF 0xE0)
+    const srTable = {
+      3: [44100, 48000, 32000], // MPEG 1
+      2: [22050, 24000, 16000], // MPEG 2
+      0: [11025, 12000, 8000],  // MPEG 2.5
+    };
+    const searchEnd = Math.min(view.byteLength - 4, offset + 4096);
+    for (let i = offset; i <= searchEnd; i++) {
+      if (bytes[i] !== 0xff || (bytes[i + 1] & 0xe0) !== 0xe0) continue;
+      const versionId = (bytes[i + 1] >> 3) & 0x03;
+      const layerId = (bytes[i + 1] >> 1) & 0x03;
+      const brIdx = (bytes[i + 2] >> 4) & 0x0f;
+      const srIdx = (bytes[i + 2] >> 2) & 0x03;
+      const chMode = (bytes[i + 3] >> 6) & 0x03;
+
+      if (versionId === 1 || layerId === 0 || brIdx === 0 || brIdx === 15 || srIdx === 3) continue;
+      const sr = srTable[versionId]?.[srIdx] || 0;
+      if (!sr) continue;
+
+      out.codec = layerId === 1 ? "MP3" : layerId === 2 ? "MP2" : "MP1";
+      out.codecVerified = true;
+      out.sampleRate = sr;
+      out.channels = chMode === 3 ? 1 : 2;
+
+      // Scan first frame for LAME / Lavf encoder tag (after Xing / Info header)
+      const lameIdx = findAscii(bytes, "LAME", i, Math.min(view.byteLength, i + 512));
+      if (lameIdx !== -1 && lameIdx + 9 <= view.byteLength) {
+        const lameStr = readAscii(view, lameIdx, 9).replace(/[^\x20-\x7e]/g, "").trim();
+        if (lameStr.startsWith("LAME")) out.vendor = lameStr;
+      } else if (!out.vendor) {
+        const lavfIdx = findAscii(bytes, "Lavf", i, Math.min(view.byteLength, i + 512));
+        if (lavfIdx !== -1 && lavfIdx + 12 <= view.byteLength) {
+          out.vendor = readAscii(view, lavfIdx, 12).replace(/[^\x20-\x7e]/g, "").trim();
+        }
+      }
+      return out;
+    }
+
+    if (hasId3) {
+      out.codec = "MP3";
+      out.codecVerified = true;
+      return out;
+    }
+    return null;
+  }
+
+  // Helper: Parse AIFF / AIFC (FORM....AIFF / AIFC)
+  function parseAiffHeader(view, empty) {
+    let offset = 12;
+    while (offset + 8 <= view.byteLength) {
+      const chunkId = readAscii(view, offset, 4);
+      const chunkSize = view.getUint32(offset + 4, false);
+      offset += 8;
+      if (chunkId === "COMM" && offset + 18 <= view.byteLength) {
+        const channels = view.getUint16(offset, false);
+        const bitDepth = view.getUint16(offset + 6, false);
+        // 80-bit IEEE 754 extended float sample rate
+        const exp = ((view.getUint8(offset + 8) & 0x7f) << 8) | view.getUint8(offset + 9);
+        const hiMant = view.getUint32(offset + 10, false);
+        const sr = exp > 0 ? Math.round(hiMant * Math.pow(2, exp - 16383 - 31)) : 0;
+        return {
+          ...empty,
+          codec: "AIFF",
+          codecVerified: true,
+          container: "AIFF",
+          channels,
+          bitDepth,
+          sampleRate: sr > 0 && sr <= 768000 ? sr : 0,
+        };
+      }
+      offset += chunkSize + (chunkSize % 2);
+      if (chunkSize === 0) break;
+    }
+    return null;
+  }
+
+  // Extensible Pure JS Binary Magic-Bytes & Container Header Parser
+  // Supports: FLAC, WAV (+ PCM zero-pad & LIST/INFO), Ogg (Opus/Vorbis/FLAC),
+  // WebM/Matroska (Opus/Vorbis/FLAC/AAC/MP3), MP4/M4A (ALAC/FLAC/Opus/AAC), MP3 (ID3v2+LAME), AIFF
+  function parseAudioHeader(arrayBuffer, fileName = "") {
+    const fallbackCodec = inferCodecFromName(fileName);
+    const empty = {
+      codec: fallbackCodec,
+      codecVerified: false,
+      container: "",
+      sampleRate: 0,
+      origSampleRate: 0,
+      bitDepth: 0,
+      channels: 0,
+      md5: "",
+      effectiveBitDepth: 0,
+      isZeroPadded: false,
+      bitDepthSource: "",
+      vendor: "",
+      tagTitle: "",
+      tagArtist: "",
+      tagAlbum: "",
+    };
+    if (!arrayBuffer || arrayBuffer.byteLength < 12) return empty;
+
+    const view = new DataView(arrayBuffer);
+    const bytes = new Uint8Array(arrayBuffer);
+    const magic4 = readAscii(view, 0, 4);
+
+    // 1. FLAC ("fLaC")
+    if (magic4 === "fLaC") {
       let offset = 4;
+      const result = { ...empty, codec: "FLAC", codecVerified: true, container: "FLAC" };
+      let foundStreamInfo = false;
+      let foundVorbis = false;
+
       while (offset + 4 <= view.byteLength) {
         const headerByte = view.getUint8(offset);
         const isLast = (headerByte & 0x80) !== 0;
@@ -130,7 +749,7 @@
           view.getUint8(offset + 3);
         offset += 4;
 
-        if (blockType === 0 && offset + 34 <= view.byteLength) {
+        if (blockType === 0 && !foundStreamInfo && offset + 34 <= view.byteLength) {
           const b10 = view.getUint8(offset + 10);
           const b11 = view.getUint8(offset + 11);
           const b12 = view.getUint8(offset + 12);
@@ -148,31 +767,42 @@
             md5 += b.toString(16).padStart(2, "0");
           }
 
-          return {
-            codec: "FLAC",
-            sampleRate: sampleRate > 0 ? sampleRate : 0,
-            bitDepth: bitDepth > 0 ? bitDepth : 0,
-            channels: channels > 0 ? channels : 0,
-            md5: nonZero ? md5 : "",
-            effectiveBitDepth: 0,
-            isZeroPadded: false,
-            bitDepthSource: "",
-          };
+          result.sampleRate = sampleRate > 0 ? sampleRate : 0;
+          result.bitDepth = bitDepth > 0 ? bitDepth : 0;
+          result.channels = channels > 0 ? channels : 0;
+          result.md5 = nonZero ? md5 : "";
+          foundStreamInfo = true;
+        } else if (blockType === 4 && !foundVorbis && blockLen > 0 && offset + 4 <= view.byteLength) {
+          const vc = parseVorbisCommentBlock(view, offset, blockLen);
+          if (vc) {
+            result.vendor = vc.vendor;
+            result.tagTitle = vc.tagTitle;
+            result.tagArtist = vc.tagArtist;
+            result.tagAlbum = vc.tagAlbum;
+            foundVorbis = true;
+          }
         }
 
+        if (foundStreamInfo && foundVorbis) break;
         offset += blockLen;
-        if (isLast || blockLen <= 0) break;
+        if (isLast || blockLen < 0) break;
       }
+
+      return result;
     }
 
-    // WAV: RIFF .... WAVE
-    if (readAscii(view, 0, 4) === "RIFF" && readAscii(view, 8, 4) === "WAVE") {
+    // 2. WAV / RIFF ("RIFF....WAVE")
+    if (magic4 === "RIFF" && readAscii(view, 8, 4) === "WAVE") {
       let offset = 12;
       let audioFormat = 0;
       let channels = 0;
       let sampleRate = 0;
       let bitDepth = 0;
       let pcmCheck = null;
+      let tagTitle = "";
+      let tagArtist = "";
+      let tagAlbum = "";
+      let vendor = "";
 
       while (offset + 8 <= view.byteLength) {
         const chunkId = readAscii(view, offset, 4);
@@ -185,9 +815,25 @@
           sampleRate = view.getUint32(offset + 4, true);
           bitDepth = view.getUint16(offset + 14, true);
           if (audioFormat === 0xfffe && offset + 26 <= view.byteLength) {
-            // WAVE_FORMAT_EXTENSIBLE: check subformat tag (1 = PCM)
             const subFmt = view.getUint16(offset + 24, true);
-            if (subFmt === 1) audioFormat = 1;
+            if (subFmt === 1 || subFmt === 3) audioFormat = subFmt;
+          }
+        } else if (chunkId === "LIST" && offset + 4 <= view.byteLength && readAscii(view, offset, 4) === "INFO") {
+          let sub = offset + 4;
+          const listEnd = Math.min(view.byteLength, offset + chunkSize);
+          while (sub + 8 <= listEnd) {
+            const id = readAscii(view, sub, 4);
+            const sz = view.getUint32(sub + 4, true);
+            sub += 8;
+            if (sz > 0 && sub + sz <= listEnd) {
+              const val = readUtf8(view, sub, sz).replace(/\0+$/g, "").trim();
+              if (id === "INAM" && !tagTitle) tagTitle = val;
+              else if (id === "IART" && !tagArtist) tagArtist = val;
+              else if (id === "IPRD" && !tagAlbum) tagAlbum = val;
+              else if (id === "ISFT" && !vendor) vendor = val;
+            }
+            sub += sz + (sz % 2);
+            if (sz === 0) break;
           }
         } else if (chunkId === "data" && audioFormat === 1 && bitDepth >= 16) {
           pcmCheck = inspectWavPcmBitDepth(view, offset, chunkSize, bitDepth);
@@ -198,30 +844,55 @@
         if (chunkSize === 0) break;
       }
 
-      if (sampleRate > 0 || bitDepth > 0) {
-        return {
-          codec: "WAV",
-          sampleRate,
-          bitDepth,
-          channels,
-          md5: "",
-          effectiveBitDepth: pcmCheck?.effectiveBitDepth || 0,
-          isZeroPadded: Boolean(pcmCheck?.isZeroPadded),
-          bitDepthSource: pcmCheck?.bitDepthSource || "",
-        };
-      }
+      return {
+        ...empty,
+        codec: "WAV",
+        codecVerified: true,
+        container: "RIFF",
+        sampleRate,
+        bitDepth,
+        channels,
+        effectiveBitDepth: pcmCheck?.effectiveBitDepth || 0,
+        isZeroPadded: Boolean(pcmCheck?.isZeroPadded),
+        bitDepthSource: pcmCheck?.bitDepthSource || "",
+        vendor,
+        tagTitle,
+        tagArtist,
+        tagAlbum,
+      };
     }
 
-    return {
-      codec: fallbackCodec,
-      sampleRate: 0,
-      bitDepth: 0,
-      channels: 0,
-      md5: "",
-      effectiveBitDepth: 0,
-      isZeroPadded: false,
-      bitDepthSource: "",
-    };
+    // 3. Ogg Container ("OggS" -> Opus / Vorbis / Ogg FLAC)
+    if (magic4 === "OggS") {
+      const ogg = parseOggHeader(view, empty);
+      if (ogg) return ogg;
+    }
+
+    // 4. WebM / Matroska (EBML 0x1A 0x45 0xDF 0xA3)
+    if (bytes[0] === 0x1a && bytes[1] === 0x45 && bytes[2] === 0xdf && bytes[3] === 0xa3) {
+      const ebml = parseEbmlHeader(view, bytes, empty);
+      if (ebml) return ebml;
+    }
+
+    // 5. MP4 / M4A / MOV (ISO BMFF "ftyp" at offset 4)
+    if (view.byteLength >= 12 && readAscii(view, 4, 4) === "ftyp") {
+      const mp4 = parseMp4Header(view, bytes, empty);
+      if (mp4) return mp4;
+    }
+
+    // 6. AIFF / AIFC ("FORM....AIFF" / "AIFC")
+    if (magic4 === "FORM" && (readAscii(view, 8, 4) === "AIFF" || readAscii(view, 8, 4) === "AIFC")) {
+      const aiff = parseAiffHeader(view, empty);
+      if (aiff) return aiff;
+    }
+
+    // 7. MP3 ("ID3" tag OR raw MPEG audio frame sync 0xFFE0)
+    if (readAscii(view, 0, 3) === "ID3" || (bytes[0] === 0xff && (bytes[1] & 0xe0) === 0xe0)) {
+      const mp3 = parseMp3Header(view, bytes, empty);
+      if (mp3) return mp3;
+    }
+
+    return empty;
   }
 
   // Zero-Pad Bit-Depth forensic check on decoded Float32 PCM (works for 24-bit FLAC & WAV)
@@ -246,7 +917,6 @@
       };
     }
 
-    // Float32 preserves exact 24-bit integer grid only when decoded at native sample rate (no resampling)
     if (nativeSr > 0 && decodedSr !== nativeSr) {
       return {
         declaredBitDepth: declared,
@@ -282,7 +952,6 @@
       }
     }
 
-    // Require strong integer-grid alignment so floating-point / lossy tracks aren't misread
     if (nonZero < 64 || gridAligned / nonZero < 0.92 || orMask === 0) {
       return {
         declaredBitDepth: declared,
@@ -503,6 +1172,10 @@
     const binHz = sr / fftSz;
     const nyquist = sr / 2;
 
+    // Reference bin width = 48 kHz / 8192-pt (5.86 Hz). Wider FFT bins integrate more
+    // broadband noise power (+3 dB per doubling of binHz), so compensate Hi-Res noise caps.
+    const binNoiseShiftDb = Math.max(-6, Math.min(12, 10 * Math.log10(binHz / 5.859375)));
+
     const midStart = Math.min(holdArr.length - 1, Math.floor(2000 / binHz));
     const midEnd = Math.min(holdArr.length - 1, Math.max(midStart, Math.floor(8000 / binHz)));
     const midVals = [];
@@ -512,24 +1185,45 @@
     const refDb = percentile(midVals, 0.8);
     if (refDb < -72) return { cutoffHz: null, refDb, isBrickwall: false };
 
-    let noiseFloorDb = -104;
-    const nfLow = Math.max(nyquist - 1500, 22500);
-    if (nyquist >= 23500 && nfLow < nyquist - 50) {
-      const nfStart = Math.min(holdArr.length - 1, Math.floor(nfLow / binHz));
-      const nfEnd = Math.min(holdArr.length - 1, Math.max(nfStart, Math.floor((nyquist - 40) / binHz)));
-      const nfVals = [];
-      for (let i = nfStart; i <= nfEnd; i++) {
-        nfVals.push(holdArr[i]);
+    const isHiRes = nyquist > 30000;
+    let threshold;
+
+    if (isHiRes) {
+      const nfLow = Math.max(nyquist - 4000, 38000);
+      const nfHigh = nyquist - 200;
+      const nfMin = -108 + binNoiseShiftDb;
+      const nfCap = -86 + binNoiseShiftDb;
+      let noiseFloorDb = -102 + binNoiseShiftDb;
+      if (nfLow < nfHigh) {
+        const nfStart = Math.min(holdArr.length - 1, Math.floor(nfLow / binHz));
+        const nfEnd = Math.min(holdArr.length - 1, Math.max(nfStart, Math.floor(nfHigh / binHz)));
+        const nfVals = [];
+        for (let i = nfStart; i <= nfEnd; i++) nfVals.push(holdArr[i]);
+        if (nfVals.length > 0) {
+          noiseFloorDb = Math.max(nfMin, Math.min(nfCap, percentile(nfVals, 0.35)));
+        }
       }
-      if (nfVals.length > 0) {
-        noiseFloorDb = Math.max(-118, Math.min(-98, percentile(nfVals, 0.1)));
+      threshold = Math.max(refDb - 60.0, noiseFloorDb + 5.5);
+    } else {
+      // Standard 44.1/48 kHz: track smooth roll-offs down to the visible -100 dB floor
+      // so Live Capture tracks Full Scan closely, while strict narrow-cliff detection below
+      // locks real codec/CD brickwalls (16k / 18k / 20k / 22.05k) onto their vertical edge.
+      const nfLow = Math.max(nyquist - 1500, 22500);
+      const nfHigh = nyquist - 40;
+      let noiseFloorDb = -108;
+      if (nyquist >= 23500 && nfLow < nfHigh) {
+        const nfStart = Math.min(holdArr.length - 1, Math.floor(nfLow / binHz));
+        const nfEnd = Math.min(holdArr.length - 1, Math.max(nfStart, Math.floor(nfHigh / binHz)));
+        const nfVals = [];
+        for (let i = nfStart; i <= nfEnd; i++) nfVals.push(holdArr[i]);
+        if (nfVals.length > 0) {
+          noiseFloorDb = Math.max(-116, Math.min(-104, percentile(nfVals, 0.1)));
+        }
       }
+      threshold = Math.min(-99.5, Math.max(refDb - 65.0, noiseFloorDb + 3.5));
     }
 
-    const floorThreshold = noiseFloorDb + 5.0;
-    const threshold = Math.max(refDb - 64, floorThreshold);
-
-    const stepHz = Math.max(nyquist > 30000 ? 400 : 150, Math.ceil(binHz));
+    const stepHz = Math.max(isHiRes ? 400 : 150, Math.ceil(binHz));
     const bands = [];
 
     for (let f = 8000; f <= nyquist - stepHz; f += stepHz) {
@@ -539,21 +1233,96 @@
       for (let i = bStart; i <= bEnd; i++) {
         slice.push(holdArr[i]);
       }
-      bands.push({ freq: f + stepHz / 2, db: percentile(slice, 0.8) });
+      // 90th percentile tracks the displayed Max-Hold peak curve closely while ignoring 1-bin spikes
+      bands.push({ freq: f + stepHz / 2, db: percentile(slice, 0.9) });
     }
 
+    if (bands.length < 4) return { cutoffHz: 8000, refDb, isBrickwall: true };
+
+    let hitIdx = -1;
     for (let i = bands.length - 1; i >= 1; i--) {
       if (bands[i].db > threshold && bands[i - 1].db > threshold) {
-        const cutoffHz = Math.round(bands[i].freq);
-        const belowIdx = Math.max(0, i - 3);
-        const aboveIdx = Math.min(bands.length - 1, i + 3);
-        const dropDb = bands[belowIdx].db - bands[aboveIdx].db;
-        const isBrickwall = dropDb >= 26;
-        return { cutoffHz, refDb, isBrickwall };
+        hitIdx = i;
+        break;
       }
     }
 
-    return { cutoffHz: 8000, refDb, isBrickwall: true };
+    if (hitIdx < 0) return { cutoffHz: 8000, refDb, isBrickwall: true };
+
+    // Strict narrow-window Brickwall Cliff Refinement:
+    // True codec/CD brickwalls (MP3 16k, AAC 18k, Opus 20k, CD 22.05k) drop >= 24 dB within a
+    // narrow ~450 Hz transition (~55+ dB/kHz), whereas Chrome tabCapture's gentle 22-23.5 kHz
+    // anti-aliasing roll-off drops only ~14-20 dB per 450 Hz and will not falsely trigger.
+    const narrowSteps = Math.max(2, Math.min(4, Math.round((isHiRes ? 1000 : 450) / stepHz)));
+    const wideSteps = Math.max(narrowSteps + 1, Math.min(6, Math.round((isHiRes ? 1600 : 750) / stepHz)));
+    const belowIdx = Math.max(0, hitIdx - narrowSteps);
+    const aboveIdx = Math.min(bands.length - 1, hitIdx + narrowSteps);
+    const dropDb = bands[belowIdx].db - bands[aboveIdx].db;
+    let isBrickwall = dropDb >= 25;
+
+    let refinedIdx = hitIdx;
+    const searchBack = Math.max(wideSteps, Math.round((isHiRes ? 3200 : 3600) / stepHz));
+    const maxCliffFreq = nyquist - (isHiRes ? 2000 : 1100);
+    let bestSlope = 0;
+    let bestCliffIdx = -1;
+
+    for (let k = Math.max(narrowSteps, hitIdx - searchBack); k <= hitIdx; k++) {
+      if (bands[k].freq > maxCliffFreq) continue;
+      const preVals = [];
+      for (let j = Math.max(0, k - narrowSteps); j < k; j++) preVals.push(bands[j].db);
+      const postVals = [];
+      for (let j = k; j < Math.min(bands.length, k + narrowSteps + 1); j++) postVals.push(bands[j].db);
+      if (!preVals.length || !postVals.length) continue;
+
+      const preLevel = percentile(preVals, 0.7);
+      const postLevel = percentile(postVals, 0.5);
+      const narrowSlope = preLevel - postLevel;
+
+      const immediateDrop =
+        bands[Math.max(0, k - 1)].db -
+        bands[Math.min(bands.length - 1, k + narrowSteps - 1)].db;
+
+      const tailVals = [];
+      for (let j = Math.min(bands.length - 1, k + wideSteps); j < bands.length; j++) {
+        tailVals.push(bands[j].db);
+      }
+      const tailPeak = tailVals.length ? percentile(tailVals, 0.85) : -140;
+
+      if (
+        narrowSlope >= 24 &&
+        immediateDrop >= 22 &&
+        preLevel > refDb - 36 &&
+        tailPeak < preLevel - 24
+      ) {
+        if (narrowSlope > bestSlope) {
+          bestSlope = narrowSlope;
+          bestCliffIdx = k;
+        }
+      }
+    }
+
+    if (bestCliffIdx >= 0) {
+      isBrickwall = true;
+      const shVals = [];
+      for (let j = Math.max(0, bestCliffIdx - narrowSteps); j < bestCliffIdx; j++) {
+        shVals.push(bands[j].db);
+      }
+      const shoulderRef = percentile(shVals, 0.7);
+      const midDrop = shoulderRef - 18.0;
+      refinedIdx = bestCliffIdx;
+      for (
+        let j = Math.max(0, bestCliffIdx - narrowSteps);
+        j < Math.min(bands.length - 1, bestCliffIdx + narrowSteps);
+        j++
+      ) {
+        if (bands[j].db >= midDrop && bands[j + 1].db < midDrop) {
+          refinedIdx = j;
+          break;
+        }
+      }
+    }
+
+    return { cutoffHz: Math.round(bands[refinedIdx].freq), refDb, isBrickwall };
   }
 
   function downsampleForCanvas(arr, outCount) {
@@ -569,6 +1338,23 @@
         if (arr[j] > maxVal) maxVal = arr[j];
       }
       out[i] = Math.round(maxVal * 10) / 10;
+    }
+    return out;
+  }
+
+  function downsampleToArray(srcArr, outCount, reuseArr) {
+    const out = reuseArr && reuseArr.length === outCount ? reuseArr : new Float32Array(outCount);
+    const binCount = srcArr.length;
+    const step = binCount / outCount;
+
+    for (let i = 0; i < outCount; i++) {
+      const start = Math.floor(i * step);
+      const end = Math.min(binCount, Math.max(start + 1, Math.floor((i + 1) * step)));
+      let maxVal = -140;
+      for (let j = start; j < end; j++) {
+        if (srcArr[j] > maxVal) maxVal = srcArr[j];
+      }
+      out[i] = maxVal;
     }
     return out;
   }
@@ -595,6 +1381,29 @@
     return out;
   }
 
+  function computeLog31ToArray(srcArr, sr, fftSz, reuseArr) {
+    const n = ISO_31_BANDS.length;
+    const out = reuseArr && reuseArr.length === n ? reuseArr : new Float32Array(n);
+    const binHz = sr / fftSz;
+    const maxIdx = srcArr.length - 1;
+    const halfStep = Math.pow(2, 1 / 6);
+
+    for (let i = 0; i < n; i++) {
+      const fc = ISO_31_BANDS[i];
+      const fLow = fc / halfStep;
+      const fHigh = fc * halfStep;
+      const bStart = Math.max(1, Math.min(maxIdx, Math.floor(fLow / binHz)));
+      const bEnd = Math.max(bStart, Math.min(maxIdx, Math.ceil(fHigh / binHz)));
+
+      let maxVal = -140;
+      for (let b = bStart; b <= bEnd; b++) {
+        if (srcArr[b] > maxVal) maxVal = srcArr[b];
+      }
+      out[i] = maxVal;
+    }
+    return out;
+  }
+
   function resampleMaxHold(oldHold, oldFftSize, newBins, newFftSize) {
     const next = new Float32Array(newBins).fill(-140);
     if (!oldHold || !oldHold.length) return next;
@@ -611,6 +1420,49 @@
       next[i] = peak > -135 ? Math.max(-140, peak + gainAdjust) : -140;
     }
     return next;
+  }
+
+  function formatBitDepthLabel(declared, effective, isZeroPadded) {
+    if (!declared) return "";
+    if (isZeroPadded && effective > 0) return `${effective}→${declared} PAD`;
+    if (effective > 0 && effective === declared) return `${effective}/${declared}-bit`;
+    return `${declared}-bit`;
+  }
+
+  function formatSpecSummary(info) {
+    const parts = [];
+    if (info.title) parts.push(info.title);
+
+    const fmtBits = [];
+    if (info.codec) fmtBits.push(info.codec.toUpperCase());
+    if (info.avgKbps > 0) fmtBits.push(`${info.avgKbps} kbps`);
+    const bitLbl = formatBitDepthLabel(
+      info.nativeBitDepth,
+      info.effectiveBitDepth,
+      info.isZeroPadded
+    );
+    const srHz = info.nativeSampleRate || info.sampleRate || 0;
+    const srLbl = srHz > 0 ? `${(srHz / 1000).toFixed(1)} kHz` : "";
+    const detail = [bitLbl, srLbl].filter(Boolean).join(" / ");
+    if (detail) fmtBits.push(`(${detail})`);
+    if (fmtBits.length) parts.push(fmtBits.join(" "));
+
+    if (info.vendor) parts.push(`Enc: ${shortenVendor(info.vendor)}`);
+    if (info.cutoffHz) parts.push(`Cutoff ~${(info.cutoffHz / 1000).toFixed(1)} kHz`);
+    if (info.integratedLufs != null) parts.push(`I ${info.integratedLufs.toFixed(1)} LUFS`);
+    if (info.shortTermLufs != null) {
+      parts.push(`${info.isFullScan ? "MaxS" : "S"} ${info.shortTermLufs.toFixed(1)} LUFS`);
+    }
+    if (info.lraLu != null) parts.push(`LRA ${info.lraLu.toFixed(1)} LU`);
+    if (info.plrDb != null) parts.push(`PLR ${info.plrDb.toFixed(1)} dB`);
+    const tp = info.maxTruePeakDbtp > -90 ? info.maxTruePeakDbtp : info.truePeakDbtp;
+    if (tp != null && tp > -90) parts.push(`TP ${tp.toFixed(1)} dBTP`);
+    if (info.crestDb != null) parts.push(`DR ${info.crestDb.toFixed(1)} dB`);
+    if (info.phaseCorr != null) {
+      parts.push(`Φ ${info.phaseCorr >= 0 ? "+" : ""}${info.phaseCorr.toFixed(2)}`);
+    }
+    if (info.fftSize) parts.push(`FFT ${info.fftSize}-pt`);
+    return parts.join(" | ");
   }
 
   // Dynamic cached Radix-2 FFT tables
@@ -732,36 +1584,21 @@
     }
   }
 
-  async function decodeAtNativeSampleRate(arrayBuffer, nativeSampleRate) {
-    const preferredSr =
-      nativeSampleRate >= 8000 && nativeSampleRate <= 192000 ? nativeSampleRate : 48000;
-
-    try {
-      const offCtx = new OfflineAudioContext(2, 1, preferredSr);
-      return await offCtx.decodeAudioData(arrayBuffer.slice(0));
-    } catch {
-      const fallbackCtx = new OfflineAudioContext(2, 1, 48000);
-      return await fallbackCtx.decodeAudioData(arrayBuffer.slice(0));
-    }
-  }
-
-  // Full offline analysis for both file:// Scan Full and Drag & Drop local files
-  async function analyzeAudioArrayBuffer(arrayBuffer, options = {}) {
-    const t0 = performance.now();
-    const fileName = options.fileName || "";
-    const fileBytes = arrayBuffer.byteLength;
-    const scanFftSize = sanitizeFftSize(options.fftSize || DEFAULT_FFT_SIZE);
+  // Pure CPU DSP stage (runs cleanly inside Web Worker OR main-thread fallback)
+  function runDecodedPcmAnalysis(chL, chR, params, onProgress) {
+    const t0 = params.startTime ?? performance.now();
+    const sr = params.sampleRate;
+    const duration = params.duration;
+    const numberOfChannels = params.numberOfChannels || 2;
+    const parsedHeader = params.headerMeta || {};
+    const fileName = params.fileName || "";
+    const fileBytes = params.fileBytes || 0;
+    const scanFftSize = sanitizeFftSize(params.fftSize || DEFAULT_FFT_SIZE);
     const fftTables = getFftTables(scanFftSize);
+    const len = chL.length;
+    const right = chR || chL;
 
-    const parsedHeader = parseAudioHeader(arrayBuffer, fileName);
-    const nativeSampleRate = options.nativeSampleRate || parsedHeader.sampleRate || 0;
-    const audioBuffer = await decodeAtNativeSampleRate(arrayBuffer, nativeSampleRate);
-
-    const sr = audioBuffer.sampleRate;
-    const duration = audioBuffer.duration;
-    const len = audioBuffer.length;
-    const chL = audioBuffer.getChannelData(0);
-    const chR = audioBuffer.numberOfChannels > 1 ? audioBuffer.getChannelData(1) : chL;
+    if (onProgress) onProgress(18, "True Peak & Stereo Phase");
 
     // Pass 1: Stereo Peaks, RMS, 4x True Peak, Phase Correlation
     let sumSqL = 0;
@@ -772,7 +1609,7 @@
 
     for (let i = 0; i < len; i++) {
       const l = chL[i];
-      const r = chR[i];
+      const r = right[i];
       const al = l < 0 ? -l : l;
       const ar = r < 0 ? -r : r;
       if (al > peakL) peakL = al;
@@ -782,7 +1619,7 @@
       sumLR += l * r;
     }
 
-    const tpAbs = Math.max(estimateTruePeakAbs(chL), estimateTruePeakAbs(chR));
+    const tpAbs = Math.max(estimateTruePeakAbs(chL), estimateTruePeakAbs(right));
     const rmsL = Math.sqrt(sumSqL / len);
     const rmsR = Math.sqrt(sumSqR / len);
     const peakMono = Math.max(peakL, peakR);
@@ -799,12 +1636,13 @@
     const denom = Math.sqrt(sumSqL * sumSqR);
     const phaseCorr = denom > 1e-9 ? Math.max(-1, Math.min(1, sumLR / denom)) : null;
 
-    // Zero-Pad Bit-Depth check
-    const bitCheck = analyzeBitDepthFromDecoded(chL, chR, parsedHeader, sr);
+    if (onProgress) onProgress(32, "Zero-Pad Bit-Depth");
+    const bitCheck = analyzeBitDepthFromDecoded(chL, right, parsedHeader, sr);
 
+    if (onProgress) onProgress(42, "EBU R128 K-Weighting");
     // K-Weighting pass for EBU R128: Integrated, Max Momentary, Max Short-Term, LRA & PLR
     const kL = new Float32Array(chL);
-    const kR = new Float32Array(chR);
+    const kR = new Float32Array(right);
     const shelfC = makeHighShelfCoeffs(sr, 1681.974, 3.9998, 0.7071);
     const hpC = makeHighPassCoeffs(sr, 38.135, 0.5003);
     applyBiquadInPlace(kL, shelfC);
@@ -827,7 +1665,6 @@
       hopPowers[h] = (sL + sR) / hop;
     }
 
-    // 400 ms blocks (4 hops) -> Integrated LUFS & Max Momentary
     const blocks400 = [];
     let maxMomPower = 0;
     for (let h = 0; h <= numHops - 4; h++) {
@@ -838,7 +1675,6 @@
     const integratedLufs = computeGatedIntegratedLufs(blocks400);
     const maxMomentaryLufs = maxMomPower > 1e-10 ? -0.691 + 10 * Math.log10(maxMomPower) : null;
 
-    // 3.0 s blocks (30 hops) -> LRA (EBU Tech 3342) & Max Short-Term
     const blocks3s = [];
     let maxStPower = 0;
     if (numHops >= 30) {
@@ -859,6 +1695,8 @@
       integratedLufs !== null && truePeakDbtp > -90
         ? Math.max(0, truePeakDbtp - integratedLufs)
         : null;
+
+    if (onProgress) onProgress(58, `FFT ${scanFftSize}-pt`);
 
     // Pass 2: 540-column x 204-bin Full-Track FFT Spectrogram + Max-Hold + Average Spectrum
     const NUM_COLS = 540;
@@ -885,7 +1723,7 @@
 
       for (let i = 0; i < scanFftSize; i++) {
         const idx = offset + i;
-        const sample = idx < len ? 0.5 * (chL[idx] + chR[idx]) : 0;
+        const sample = idx < len ? 0.5 * (chL[idx] + right[idx]) : 0;
         re[i] = sample * hann[i];
         im[i] = 0;
       }
@@ -911,6 +1749,11 @@
       }
 
       wfCols[c] = downsampleForCanvas(sliceDb, WF_BINS);
+
+      if (onProgress && c > 0 && c % 45 === 0) {
+        const pct = Math.min(97, 58 + Math.round((c / NUM_COLS) * 39));
+        onProgress(pct, `FFT ${scanFftSize}-pt`);
+      }
     }
 
     const fullAvgSpec = new Float32Array(binCount);
@@ -927,21 +1770,29 @@
     const avgKbps = duration > 0.2 ? Math.round((fileBytes * 8) / duration / 1000) : 0;
     const r1 = (v) => (v !== null && Number.isFinite(v) ? Math.round(v * 10) / 10 : null);
 
+    if (onProgress) onProgress(100, "Done");
+
     return {
       ok: true,
       fullScan: true,
-      tabId: options.tabId ?? null,
+      tabId: params.tabId ?? null,
       fileName,
       fileBytes,
       avgKbps,
-      codec: parsedHeader.codec,
+      codec: parsedHeader.codec || inferCodecFromName(fileName),
+      codecVerified: Boolean(parsedHeader.codecVerified),
+      container: parsedHeader.container || "",
       nativeSampleRate: parsedHeader.sampleRate || sr,
       nativeBitDepth: bitCheck.declaredBitDepth || parsedHeader.bitDepth || 0,
       effectiveBitDepth: bitCheck.effectiveBitDepth || 0,
       isZeroPadded: Boolean(bitCheck.isZeroPadded),
       bitDepthSource: bitCheck.bitDepthSource || "",
-      nativeChannels: parsedHeader.channels || audioBuffer.numberOfChannels,
+      nativeChannels: parsedHeader.channels || numberOfChannels,
       nativeMd5: parsedHeader.md5 || "",
+      nativeVendor: parsedHeader.vendor || "",
+      tagTitle: parsedHeader.tagTitle || "",
+      tagArtist: parsedHeader.tagArtist || "",
+      tagAlbum: parsedHeader.tagAlbum || "",
       fftSize: scanFftSize,
       sampleRate: sr,
       nyquist: sr / 2,
@@ -974,13 +1825,148 @@
     };
   }
 
+  async function decodeAtNativeSampleRate(arrayBuffer, nativeSampleRate) {
+    const preferredSr =
+      nativeSampleRate >= 8000 && nativeSampleRate <= 192000 ? nativeSampleRate : 48000;
+
+    try {
+      const offCtx = new OfflineAudioContext(2, 1, preferredSr);
+      return await offCtx.decodeAudioData(arrayBuffer.slice(0));
+    } catch {
+      const fallbackCtx = new OfflineAudioContext(2, 1, 48000);
+      return await fallbackCtx.decodeAudioData(arrayBuffer.slice(0));
+    }
+  }
+
+  // Dedicated Web Worker pool for zero-lag background DSP
+  let dspWorker = null;
+  let workerBroken = false;
+  let nextWorkerJobId = 1;
+  const workerJobs = new Map();
+
+  function getDspWorker() {
+    if (workerBroken || typeof Worker === "undefined") return null;
+    if (dspWorker) return dspWorker;
+    try {
+      const workerUrl =
+        typeof chrome !== "undefined" && chrome.runtime?.getURL
+          ? chrome.runtime.getURL("dsp_worker.js")
+          : "dsp_worker.js";
+      dspWorker = new Worker(workerUrl);
+      dspWorker.onmessage = (e) => {
+        const msg = e.data;
+        if (!msg || msg.jobId == null) return;
+        const job = workerJobs.get(msg.jobId);
+        if (!job) return;
+        if (msg.type === "PROGRESS") {
+          if (job.onProgress) job.onProgress(msg.percent, msg.stage);
+        } else if (msg.type === "RESULT") {
+          workerJobs.delete(msg.jobId);
+          job.resolve(msg.result);
+        } else if (msg.type === "ERROR") {
+          workerJobs.delete(msg.jobId);
+          job.reject(new Error(msg.error || "DSP worker error"));
+        }
+      };
+      dspWorker.onerror = (err) => {
+        workerBroken = true;
+        for (const job of workerJobs.values()) {
+          job.reject(new Error(err?.message || "DSP worker crashed"));
+        }
+        workerJobs.clear();
+        try {
+          dspWorker.terminate();
+        } catch {
+          // Ignore
+        }
+        dspWorker = null;
+      };
+      return dspWorker;
+    } catch {
+      workerBroken = true;
+      return null;
+    }
+  }
+
+  function runPcmInWorker(chL, chR, params, onProgress) {
+    return new Promise((resolve, reject) => {
+      const worker = getDspWorker();
+      if (!worker) {
+        reject(new Error("Worker unavailable"));
+        return;
+      }
+
+      const jobId = nextWorkerJobId++;
+      workerJobs.set(jobId, { resolve, reject, onProgress });
+
+      // Copy into standalone transferable buffers (AudioBuffer channel views may share memory)
+      const leftCopy = new Float32Array(chL);
+      const isStereo = Boolean(chR && chR !== chL);
+      const rightCopy = isStereo ? new Float32Array(chR) : null;
+      const transfers = rightCopy ? [leftCopy.buffer, rightCopy.buffer] : [leftCopy.buffer];
+
+      worker.postMessage(
+        {
+          jobId,
+          chLBuffer: leftCopy.buffer,
+          chRBuffer: rightCopy ? rightCopy.buffer : null,
+          params,
+        },
+        transfers
+      );
+    });
+  }
+
+  // Full offline analysis for file:// Scan Full & Drag-and-Drop (Web Worker accelerated)
+  async function analyzeAudioArrayBuffer(arrayBuffer, options = {}) {
+    const t0 = performance.now();
+    const fileName = options.fileName || "";
+    const fileBytes = arrayBuffer.byteLength;
+    const onProgress = typeof options.onProgress === "function" ? options.onProgress : null;
+
+    if (onProgress) onProgress(5, "Parsing header");
+    const parsedHeader = parseAudioHeader(arrayBuffer, fileName);
+    const nativeSampleRate = options.nativeSampleRate || parsedHeader.sampleRate || 0;
+
+    if (onProgress) onProgress(12, "Decoding audio");
+    const audioBuffer = await decodeAtNativeSampleRate(arrayBuffer, nativeSampleRate);
+
+    const chL = audioBuffer.getChannelData(0);
+    const chR = audioBuffer.numberOfChannels > 1 ? audioBuffer.getChannelData(1) : chL;
+    const params = {
+      tabId: options.tabId ?? null,
+      fileName,
+      fileBytes,
+      fftSize: sanitizeFftSize(options.fftSize || DEFAULT_FFT_SIZE),
+      sampleRate: audioBuffer.sampleRate,
+      duration: audioBuffer.duration,
+      numberOfChannels: audioBuffer.numberOfChannels,
+      headerMeta: parsedHeader,
+    };
+
+    try {
+      const res = await runPcmInWorker(chL, chR, params, onProgress);
+      res.scanMs = Math.round(performance.now() - t0);
+      return res;
+    } catch {
+      // Fallback to in-thread DSP if Worker is unavailable
+      return runDecodedPcmAnalysis(chL, chR, { ...params, startTime: t0 }, onProgress);
+    }
+  }
+
   globalThis.AudioAnalyzer = {
     DEFAULT_FFT_SIZE,
     VALID_FFT_SIZES,
     ISO_31_BANDS,
+    DEFAULT_PREFS,
     sanitizeFftSize,
+    sanitizePrefs,
+    loadPrefs,
+    savePrefs,
     percentile,
+    extractUrlExtension,
     inferCodecFromName,
+    shortenVendor,
     parseAudioHeader,
     analyzeBitDepthFromDecoded,
     estimateTruePeakAbs,
@@ -989,8 +1975,13 @@
     EbuR128Tracker,
     detectCutoffHz,
     downsampleForCanvas,
+    downsampleToArray,
     computeLog31Bins,
+    computeLog31ToArray,
     resampleMaxHold,
+    formatBitDepthLabel,
+    formatSpecSummary,
+    runDecodedPcmAnalysis,
     analyzeAudioArrayBuffer,
   };
 })();
