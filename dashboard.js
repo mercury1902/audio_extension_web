@@ -287,7 +287,7 @@ function updateBottomStatusBar() {
   const firstProbe = probes.values().next().value;
   const fftLabel = firstProbe ? `${firstProbe.fftSize}-pt` : `${DEFAULT_FFT_SIZE}-pt`;
   document.getElementById("dashStatusRight").textContent =
-    `FFT ${fftLabel} | ${srText} | EBU R128 (I/S/LRA/PLR) | Zero-Pad Check | Spek Waterfall`;
+    `Stereo L/R FFT ${fftLabel} | ${srText} | EBU R128 + DR14 | Zero-Pad Check | Spek Waterfall`;
 }
 
 // ---------- SpectralProbe ----------
@@ -307,7 +307,8 @@ class SpectralProbe {
 
     this.stream = options.stream || null;
     this.audioNodes = options.audioNodes || [];
-    this.analyser = options.analyser || null;
+    this.fftAnalyserL = options.fftAnalyserL || null;
+    this.fftAnalyserR = options.fftAnalyserR || null;
     this.analyserL = options.analyserL || null;
     this.analyserR = options.analyserR || null;
     this.kAnalyserL = options.kAnalyserL || null;
@@ -315,10 +316,12 @@ class SpectralProbe {
     this.fftSize = sanitizeFftSize(options.fftSize || userPrefs.fftSize || DEFAULT_FFT_SIZE);
     this.sampleRate = options.sampleRate || 48000;
 
-    if (this.analyser) {
-      const bins = this.analyser.frequencyBinCount;
+    if (this.fftAnalyserL && this.fftAnalyserR) {
+      const bins = this.fftAnalyserL.frequencyBinCount;
       const tSize = options.timeFftSize || TIME_FFT_SIZE;
       this.freqData = new Float32Array(bins);
+      this.freqDataL = new Float32Array(bins);
+      this.freqDataR = new Float32Array(bins);
       this.timeDataL = new Float32Array(tSize);
       this.timeDataR = new Float32Array(tSize);
       this.kTimeDataL = new Float32Array(tSize);
@@ -328,6 +331,8 @@ class SpectralProbe {
       this.avgSpec = new Float32Array(bins).fill(-140);
     } else {
       this.freqData = null;
+      this.freqDataL = null;
+      this.freqDataR = null;
       this.timeDataL = null;
       this.timeDataR = null;
       this.kTimeDataL = null;
@@ -360,6 +365,7 @@ class SpectralProbe {
     this.lraLu = null;
     this.plrDb = null;
     this.ebuTracker = new AA.EbuR128Tracker(ANALYSIS_MS);
+    this.drTracker = new AA.Dr14Tracker(ANALYSIS_MS);
 
     this.smoothPeakL = -100;
     this.smoothPeakR = -100;
@@ -669,7 +675,7 @@ class SpectralProbe {
       return;
     }
 
-    if (this.analyser) {
+    if (this.fftAnalyserL && this.fftAnalyserR) {
       const prevMaxHold = this.maxHold;
       let prevAvgSpec = null;
       if (this.avgSpec && this.avgAccum && this.activeFrames > 0) {
@@ -679,9 +685,12 @@ class SpectralProbe {
         }
         prevAvgSpec = this.avgSpec;
       }
-      this.analyser.fftSize = valid;
-      const bins = this.analyser.frequencyBinCount;
+      this.fftAnalyserL.fftSize = valid;
+      this.fftAnalyserR.fftSize = valid;
+      const bins = this.fftAnalyserL.frequencyBinCount;
       this.freqData = new Float32Array(bins);
+      this.freqDataL = new Float32Array(bins);
+      this.freqDataR = new Float32Array(bins);
       this.maxHold = resampleMaxHold(prevMaxHold, prevFftSize, bins, valid);
       this.avgSpec = prevAvgSpec
         ? resampleMaxHold(prevAvgSpec, prevFftSize, bins, valid)
@@ -1076,8 +1085,8 @@ class SpectralProbe {
   }
 
   resetMaxHoldOnly() {
-    if (this.analyser) {
-      const bins = this.analyser.frequencyBinCount;
+    if (this.fftAnalyserL) {
+      const bins = this.fftAnalyserL.frequencyBinCount;
       this.maxHold = new Float32Array(bins).fill(-140);
       this.avgAccum = new Float64Array(bins);
       this.avgSpec = new Float32Array(bins).fill(-140);
@@ -1099,6 +1108,7 @@ class SpectralProbe {
     this.lraLu = null;
     this.plrDb = null;
     if (this.ebuTracker) this.ebuTracker.reset();
+    if (this.drTracker) this.drTracker.reset();
     this.smoothMax = null;
     this.smoothCutoffHz = null;
   }
@@ -1205,11 +1215,8 @@ class SpectralProbe {
     const peakDbfs = peakMono > 1e-7 ? 20 * Math.log10(peakMono) : -140;
     const rmsDbfs = rmsMono > 1e-7 ? 20 * Math.log10(rmsMono) : -140;
 
-    if (rmsDbfs > -55 && peakDbfs > -50) {
-      const instantCrest = Math.max(0, Math.min(35, peakDbfs - rmsDbfs));
-      this.crestDb =
-        this.crestDb === null ? instantCrest : this.crestDb + (instantCrest - this.crestDb) * 0.08;
-    }
+    const dr14 = this.drTracker.pushStats(sumSqL / n, sumSqR / n, peakL, peakR);
+    if (dr14 !== null) this.crestDb = dr14;
 
     const denom = Math.sqrt(sumSqL * sumSqR);
     if (denom > 1e-9 && rmsDbfs > -62) {
@@ -1232,6 +1239,16 @@ class SpectralProbe {
     }
   }
 
+  _readStereoFftMax() {
+    this.fftAnalyserL.getFloatFrequencyData(this.freqDataL);
+    this.fftAnalyserR.getFloatFrequencyData(this.freqDataR);
+    for (let i = 0; i < this.freqData.length; i++) {
+      const l = this.freqDataL[i];
+      const r = this.freqDataR[i];
+      this.freqData[i] = l > r ? l : r;
+    }
+  }
+
   runAnalysisTick() {
     if (this.isFullScan) return;
     if (this.isRemote) {
@@ -1241,9 +1258,9 @@ class SpectralProbe {
       }
       return;
     }
-    if (!this.analyser || !this.freqData || !this.maxHold) return;
+    if (!this.fftAnalyserL || !this.fftAnalyserR || !this.freqData || !this.maxHold) return;
 
-    this.analyser.getFloatFrequencyData(this.freqData);
+    this._readStereoFftMax();
     this._updateLocalStereoAndLoudness();
     this.totalFrames += 1;
 
@@ -1347,8 +1364,8 @@ class SpectralProbe {
     const wfStepSec = 1 / WF_COLS_PER_SEC;
     let nyquist = this.sampleRate / 2;
 
-    if (!this.isRemote && this.analyser && this.freqData && this.maxHold) {
-      this.analyser.getFloatFrequencyData(this.freqData);
+    if (!this.isRemote && this.fftAnalyserL && this.fftAnalyserR && this.freqData && this.maxHold) {
+      this._readStereoFftMax();
       this._accumulateWaterfallBins(this.freqData);
 
       this.wfAccumSec += dt;
@@ -2100,7 +2117,8 @@ class SpectralProbe {
       this.stream.getTracks().forEach((t) => t.stop());
       this.stream = null;
     }
-    this.analyser = null;
+    this.fftAnalyserL = null;
+    this.fftAnalyserR = null;
     this.analyserL = null;
     this.analyserR = null;
     this.kAnalyserL = null;
@@ -2258,10 +2276,6 @@ async function addTabForFft(preLinkTabId = null) {
 
     const initialFftSize = sanitizeFftSize(userPrefs.fftSize);
     const sourceNode = sharedAudioCtx.createMediaStreamSource(stream);
-    const analyser = sharedAudioCtx.createAnalyser();
-    analyser.fftSize = initialFftSize;
-    analyser.smoothingTimeConstant = 0.0;
-    sourceNode.connect(analyser);
 
     // Explicit 2-channel upmix bus so Mono streams feed both L & R channels cleanly
     const stereoBus = sharedAudioCtx.createGain();
@@ -2273,13 +2287,22 @@ async function addTabForFft(preLinkTabId = null) {
     // Scale time-domain window for Hi-Res sample rates (96 kHz -> 8192 = 85.3 ms > 50 ms tick)
     const timeFftSize = sharedAudioCtx.sampleRate > 50000 ? 8192 : TIME_FFT_SIZE;
 
-    // Stereo L/R splitter
+    // True Stereo L/R split for BOTH FFT spectrum (no anti-phase cancellation) and time-domain meters
     const splitter = sharedAudioCtx.createChannelSplitter(2);
+    const fftAnalyserL = sharedAudioCtx.createAnalyser();
+    const fftAnalyserR = sharedAudioCtx.createAnalyser();
+    fftAnalyserL.fftSize = initialFftSize;
+    fftAnalyserR.fftSize = initialFftSize;
+    fftAnalyserL.smoothingTimeConstant = 0.0;
+    fftAnalyserR.smoothingTimeConstant = 0.0;
+
     const analyserL = sharedAudioCtx.createAnalyser();
     const analyserR = sharedAudioCtx.createAnalyser();
     analyserL.fftSize = timeFftSize;
     analyserR.fftSize = timeFftSize;
     stereoBus.connect(splitter);
+    splitter.connect(fftAnalyserL, 0);
+    splitter.connect(fftAnalyserR, 1);
     splitter.connect(analyserL, 0);
     splitter.connect(analyserR, 1);
 
@@ -2311,8 +2334,9 @@ async function addTabForFft(preLinkTabId = null) {
       audioNodes: [
         sourceNode,
         stereoBus,
-        analyser,
         splitter,
+        fftAnalyserL,
+        fftAnalyserR,
         analyserL,
         analyserR,
         ...kChain.nodes,
@@ -2320,7 +2344,8 @@ async function addTabForFft(preLinkTabId = null) {
         kAnalyserL,
         kAnalyserR,
       ],
-      analyser,
+      fftAnalyserL,
+      fftAnalyserR,
       analyserL,
       analyserR,
       kAnalyserL,

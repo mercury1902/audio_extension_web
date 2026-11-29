@@ -683,6 +683,7 @@
       offset += 8;
       if (chunkId === "COMM" && offset + 18 <= view.byteLength) {
         const channels = view.getUint16(offset, false);
+        const totalSamples = view.getUint32(offset + 2, false);
         const bitDepth = view.getUint16(offset + 6, false);
         // 80-bit IEEE 754 extended float sample rate
         const exp = ((view.getUint8(offset + 8) & 0x7f) << 8) | view.getUint8(offset + 9);
@@ -695,6 +696,7 @@
           container: "AIFF",
           channels,
           bitDepth,
+          totalSamples,
           sampleRate: sr > 0 && sr <= 768000 ? sr : 0,
         };
       }
@@ -717,6 +719,7 @@
       origSampleRate: 0,
       bitDepth: 0,
       channels: 0,
+      totalSamples: 0,
       md5: "",
       effectiveBitDepth: 0,
       isZeroPadded: false,
@@ -758,6 +761,7 @@
           const sampleRate = (b10 << 12) | (b11 << 4) | (b12 >> 4);
           const channels = ((b12 >> 1) & 0x07) + 1;
           const bitDepth = (((b12 & 0x01) << 4) | (b13 >> 4)) + 1;
+          const totalSamples = (b13 & 0x0f) * 4294967296 + view.getUint32(offset + 14, false);
 
           let md5 = "";
           let nonZero = false;
@@ -770,6 +774,7 @@
           result.sampleRate = sampleRate > 0 ? sampleRate : 0;
           result.bitDepth = bitDepth > 0 ? bitDepth : 0;
           result.channels = channels > 0 ? channels : 0;
+          result.totalSamples = totalSamples > 0 ? totalSamples : 0;
           result.md5 = nonZero ? md5 : "";
           foundStreamInfo = true;
         } else if (blockType === 4 && !foundVorbis && blockLen > 0 && offset + 4 <= view.byteLength) {
@@ -798,6 +803,7 @@
       let channels = 0;
       let sampleRate = 0;
       let bitDepth = 0;
+      let totalSamples = 0;
       let pcmCheck = null;
       let tagTitle = "";
       let tagArtist = "";
@@ -835,8 +841,14 @@
             sub += sz + (sz % 2);
             if (sz === 0) break;
           }
-        } else if (chunkId === "data" && audioFormat === 1 && bitDepth >= 16) {
-          pcmCheck = inspectWavPcmBitDepth(view, offset, chunkSize, bitDepth);
+        } else if (chunkId === "data") {
+          const frameBytes = channels * (bitDepth >> 3);
+          if (frameBytes > 0 && chunkSize > 0) {
+            totalSamples = Math.floor(chunkSize / frameBytes);
+          }
+          if (audioFormat === 1 && bitDepth >= 16) {
+            pcmCheck = inspectWavPcmBitDepth(view, offset, chunkSize, bitDepth);
+          }
           break;
         }
 
@@ -852,6 +864,7 @@
         sampleRate,
         bitDepth,
         channels,
+        totalSamples,
         effectiveBitDepth: pcmCheck?.effectiveBitDepth || 0,
         isZeroPadded: Boolean(pcmCheck?.isZeroPadded),
         bitDepthSource: pcmCheck?.bitDepthSource || "",
@@ -1165,6 +1178,171 @@
         plrDb: r1(this.plrDb),
         maxTruePeakDbtp: this.maxTruePeakDbtp > -135 ? r1(this.maxTruePeakDbtp) : -140,
       };
+    }
+  }
+
+
+  // Authentic TT Dynamic Range / DR14 (foobar2000 foo_dr standard):
+  // Non-overlapping 3.0s blocks per channel, RMS = sqrt(2 * mean(x^2)),
+  // DR = 20 * log10(2nd_highest_block_peak / RMS_of_top_20%_loudest_blocks), averaged across L/R.
+  function computeDr14FromBlocks(rmsSqArr, peakArr) {
+    const n = rmsSqArr.length;
+    if (!n) return null;
+    const sortedRmsSq = rmsSqArr.slice().sort((a, b) => b - a);
+    const sortedPeaks = peakArr.slice().sort((a, b) => b - a);
+    const topCount = Math.max(1, Math.floor(n * 0.2));
+    let sumTopSq = 0;
+    for (let i = 0; i < topCount; i++) sumTopSq += sortedRmsSq[i];
+    const top20Rms = Math.sqrt(sumTopSq / topCount);
+    const refPeak = n >= 2 ? sortedPeaks[1] : sortedPeaks[0];
+    if (top20Rms <= 1e-9 || refPeak <= 1e-9) return null;
+    return Math.max(0, Math.min(40, 20 * Math.log10(refPeak / top20Rms)));
+  }
+
+  function computeDr14Offline(chL, chR, sr) {
+    if (!chL || !chL.length || !sr) return null;
+    const blockLen = Math.max(1, Math.round(sr * 3.0));
+    const len = chL.length;
+    const numBlocks = Math.floor(len / blockLen);
+
+    const evalChannel = (ch) => {
+      const rmsSqArr = [];
+      const peakArr = [];
+      if (numBlocks >= 1) {
+        for (let b = 0; b < numBlocks; b++) {
+          const start = b * blockLen;
+          const end = start + blockLen;
+          let sumSq = 0;
+          let peak = 0;
+          for (let i = start; i < end; i++) {
+            const v = ch[i];
+            const av = v < 0 ? -v : v;
+            if (av > peak) peak = av;
+            sumSq += v * v;
+          }
+          const rmsSq = (2 * sumSq) / blockLen;
+          if (rmsSq > 1e-10 && peak > 1e-5) {
+            rmsSqArr.push(rmsSq);
+            peakArr.push(peak);
+          }
+        }
+      } else {
+        let sumSq = 0;
+        let peak = 0;
+        for (let i = 0; i < len; i++) {
+          const v = ch[i];
+          const av = v < 0 ? -v : v;
+          if (av > peak) peak = av;
+          sumSq += v * v;
+        }
+        const rmsSq = (2 * sumSq) / len;
+        if (rmsSq > 1e-10 && peak > 1e-5) {
+          rmsSqArr.push(rmsSq);
+          peakArr.push(peak);
+        }
+      }
+      return computeDr14FromBlocks(rmsSqArr, peakArr);
+    };
+
+    const drL = evalChannel(chL);
+    const drR = chR && chR !== chL ? evalChannel(chR) : drL;
+    if (drL !== null && drR !== null) return 0.5 * (drL + drR);
+    return drL !== null ? drL : drR;
+  }
+
+  // Live DR14 Tracker matching offline TT Dynamic Range / foo_dr (3-second block accumulator)
+  class Dr14Tracker {
+    constructor(tickMs = 25) {
+      this.tickMs = Math.max(10, tickMs);
+      this.framesPerBlock = Math.max(4, Math.round(3000 / this.tickMs));
+      this.reset();
+    }
+
+    reset() {
+      this.curFrames = 0;
+      this.curSumSqL = 0;
+      this.curSumSqR = 0;
+      this.curPeakL = 0;
+      this.curPeakR = 0;
+      this.blocksRmsSqL = [];
+      this.blocksPeakL = [];
+      this.blocksRmsSqR = [];
+      this.blocksPeakR = [];
+      this.drDb = null;
+    }
+
+    pushStats(meanSqL, meanSqR, peakL, peakR) {
+      if (meanSqL <= 1e-10 && meanSqR <= 1e-10) {
+        return this.drDb;
+      }
+
+      this.curFrames += 1;
+      this.curSumSqL += meanSqL;
+      this.curSumSqR += meanSqR;
+      if (peakL > this.curPeakL) this.curPeakL = peakL;
+      if (peakR > this.curPeakR) this.curPeakR = peakR;
+
+      if (this.curFrames >= this.framesPerBlock) {
+        const rmsSqL = (2 * this.curSumSqL) / this.curFrames;
+        const rmsSqR = (2 * this.curSumSqR) / this.curFrames;
+        if (rmsSqL > 1e-10 && this.curPeakL > 1e-5) {
+          this.blocksRmsSqL.push(rmsSqL);
+          this.blocksPeakL.push(this.curPeakL);
+          if (this.blocksRmsSqL.length > 1200) {
+            this.blocksRmsSqL.shift();
+            this.blocksPeakL.shift();
+          }
+        }
+        if (rmsSqR > 1e-10 && this.curPeakR > 1e-5) {
+          this.blocksRmsSqR.push(rmsSqR);
+          this.blocksPeakR.push(this.curPeakR);
+          if (this.blocksRmsSqR.length > 1200) {
+            this.blocksRmsSqR.shift();
+            this.blocksPeakR.shift();
+          }
+        }
+        this.curFrames = 0;
+        this.curSumSqL = 0;
+        this.curSumSqR = 0;
+        this.curPeakL = 0;
+        this.curPeakR = 0;
+        this._recompute(false);
+      } else if (this.blocksRmsSqL.length < 2 && this.curFrames >= Math.min(8, this.framesPerBlock)) {
+        // Provide responsive live estimate during the first 3-6 seconds before 2 full blocks complete
+        this._recompute(true);
+      }
+
+      return this.drDb;
+    }
+
+    _recompute(includeCurrent) {
+      let rmsL = this.blocksRmsSqL;
+      let pkL = this.blocksPeakL;
+      let rmsR = this.blocksRmsSqR;
+      let pkR = this.blocksPeakR;
+
+      if (includeCurrent && this.curFrames > 0) {
+        const cRmsL = (2 * this.curSumSqL) / this.curFrames;
+        const cRmsR = (2 * this.curSumSqR) / this.curFrames;
+        if (cRmsL > 1e-10 && this.curPeakL > 1e-5) {
+          rmsL = [...rmsL, cRmsL];
+          pkL = [...pkL, this.curPeakL];
+        }
+        if (cRmsR > 1e-10 && this.curPeakR > 1e-5) {
+          rmsR = [...rmsR, cRmsR];
+          pkR = [...pkR, this.curPeakR];
+        }
+      }
+
+      const drL = computeDr14FromBlocks(rmsL, pkL);
+      const drR = computeDr14FromBlocks(rmsR, pkR);
+      if (drL !== null && drR !== null) {
+        this.drDb = Math.round(0.5 * (drL + drR) * 10) / 10;
+      } else if (drL !== null) {
+        this.drDb = Math.round(drL * 10) / 10;
+      } else if (drR !== null) {
+        this.drDb = Math.round(drR * 10) / 10;
+      }
     }
   }
 
@@ -1737,18 +1915,38 @@
     return { input: kShelf, output: kHighpass, nodes: [kShelf, kHighpass] };
   }
 
-  function applyBiquadInPlace(arr, c) {
-    let x1 = 0, x2 = 0, y1 = 0, y2 = 0;
-    const { b0, b1, b2, a1, a2 } = c;
-    for (let i = 0; i < arr.length; i++) {
-      const x0 = arr[i];
-      const y0 = b0 * x0 + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2;
-      x2 = x1;
-      x1 = x0;
-      y2 = y1;
-      y1 = y0;
-      arr[i] = y0;
+  function createBiquadState() {
+    return { x1: 0, x2: 0, y1: 0, y2: 0 };
+  }
+
+  // Zero-allocation streaming 2-stage K-Weighting over a slice [start, end) -> returns sum of squares
+  function computeKWeightedHopSumSq(src, start, end, shelfC, hpC, stShelf, stHp) {
+    const sb0 = shelfC.b0, sb1 = shelfC.b1, sb2 = shelfC.b2, sa1 = shelfC.a1, sa2 = shelfC.a2;
+    const hb0 = hpC.b0, hb1 = hpC.b1, hb2 = hpC.b2, ha1 = hpC.a1, ha2 = hpC.a2;
+    let sx1 = stShelf.x1, sx2 = stShelf.x2, sy1 = stShelf.y1, sy2 = stShelf.y2;
+    let hx1 = stHp.x1, hx2 = stHp.x2, hy1 = stHp.y1, hy2 = stHp.y2;
+    let sumSq = 0;
+
+    for (let i = start; i < end; i++) {
+      const x0 = src[i];
+      const yS = sb0 * x0 + sb1 * sx1 + sb2 * sx2 - sa1 * sy1 - sa2 * sy2;
+      sx2 = sx1;
+      sx1 = x0;
+      sy2 = sy1;
+      sy1 = yS;
+
+      const yH = hb0 * yS + hb1 * hx1 + hb2 * hx2 - ha1 * hy1 - ha2 * hy2;
+      hx2 = hx1;
+      hx1 = yS;
+      hy2 = hy1;
+      hy1 = yH;
+
+      sumSq += yH * yH;
     }
+
+    stShelf.x1 = sx1; stShelf.x2 = sx2; stShelf.y1 = sy1; stShelf.y2 = sy2;
+    stHp.x1 = hx1; stHp.x2 = hx2; stHp.y1 = hy1; stHp.y2 = hy2;
+    return sumSq;
   }
 
   // Pure CPU DSP stage (runs cleanly inside Web Worker OR main-thread fallback)
@@ -1763,11 +1961,12 @@
     const scanFftSize = sanitizeFftSize(params.fftSize || DEFAULT_FFT_SIZE);
     const fftTables = getFftTables(scanFftSize);
     const len = chL.length;
-    const right = chR || chL;
+    const isStereo = Boolean(chR && chR !== chL);
+    const right = isStereo ? chR : chL;
 
-    if (onProgress) onProgress(18, "True Peak & Stereo Phase");
+    if (onProgress) onProgress(18, "True Peak, DR14 & Stereo Phase");
 
-    // Pass 1: Stereo Peaks, RMS, 4x True Peak, Phase Correlation
+    // Pass 1: Stereo Peaks, RMS, 4x True Peak, Phase Correlation & DR14
     let sumSqL = 0;
     let sumSqR = 0;
     let sumLR = 0;
@@ -1786,7 +1985,9 @@
       sumLR += l * r;
     }
 
-    const tpAbs = Math.max(estimateTruePeakAbs(chL), estimateTruePeakAbs(right));
+    const tpAbs = isStereo
+      ? Math.max(estimateTruePeakAbs(chL), estimateTruePeakAbs(right))
+      : estimateTruePeakAbs(chL);
     const rmsL = Math.sqrt(sumSqL / len);
     const rmsR = Math.sqrt(sumSqR / len);
     const peakMono = Math.max(peakL, peakR);
@@ -1799,7 +2000,9 @@
     const peakDbfs = peakMono > 1e-7 ? 20 * Math.log10(peakMono) : -140;
     const rmsDbfs = rmsMono > 1e-7 ? 20 * Math.log10(rmsMono) : -140;
     const truePeakDbtp = tpAbs > 1e-7 ? 20 * Math.log10(tpAbs) : -140;
-    const crestDb = rmsDbfs > -80 ? Math.max(0, peakDbfs - rmsDbfs) : null;
+    const dr14Db = computeDr14Offline(chL, right, sr);
+    const crestDb =
+      dr14Db !== null ? dr14Db : rmsDbfs > -80 ? Math.max(0, peakDbfs - rmsDbfs) : null;
     const denom = Math.sqrt(sumSqL * sumSqR);
     const phaseCorr = denom > 1e-9 ? Math.max(-1, Math.min(1, sumLR / denom)) : null;
 
@@ -1807,15 +2010,13 @@
     const bitCheck = analyzeBitDepthFromDecoded(chL, right, parsedHeader, sr);
 
     if (onProgress) onProgress(42, "EBU R128 K-Weighting");
-    // K-Weighting pass for EBU R128: Integrated, Max Momentary, Max Short-Term, LRA & PLR
-    const kL = new Float32Array(chL);
-    const kR = new Float32Array(right);
+    // Streaming K-Weighting pass (0 extra PCM copies — cuts peak Worker RAM by 50%)
     const shelfC = makeKWeightingShelfCoeffs(sr);
     const hpC = makeKWeightingHpCoeffs(sr);
-    applyBiquadInPlace(kL, shelfC);
-    applyBiquadInPlace(kL, hpC);
-    applyBiquadInPlace(kR, shelfC);
-    applyBiquadInPlace(kR, hpC);
+    const stShelfL = createBiquadState();
+    const stHpL = createBiquadState();
+    const stShelfR = createBiquadState();
+    const stHpR = createBiquadState();
 
     const hop = Math.max(1, Math.round(sr * 0.1)); // 100 ms hop
     const numHops = Math.floor(len / hop);
@@ -1823,12 +2024,10 @@
     for (let h = 0; h < numHops; h++) {
       const start = h * hop;
       const end = start + hop;
-      let sL = 0;
-      let sR = 0;
-      for (let i = start; i < end; i++) {
-        sL += kL[i] * kL[i];
-        sR += kR[i] * kR[i];
-      }
+      const sL = computeKWeightedHopSumSq(chL, start, end, shelfC, hpC, stShelfL, stHpL);
+      const sR = isStereo
+        ? computeKWeightedHopSumSq(right, start, end, shelfC, hpC, stShelfR, stHpR)
+        : sL;
       hopPowers[h] = (sL + sR) / hop;
     }
 
@@ -1899,20 +2098,35 @@
         const frac = (c + (s + 0.5) / subSlices) / NUM_COLS;
         const offset = Math.max(0, Math.min(maxStart, Math.floor(frac * Math.max(1, maxStart))));
 
+        // True Stereo L/R FFT: run L and R independently and take max(pwrL, pwrR) per bin
+        // so anti-phase stereo highs (wide hi-hats, reverb, Haas synths) are never cancelled.
         for (let i = 0; i < scanFftSize; i++) {
           const idx = offset + i;
-          const sample = idx < len ? 0.5 * (chL[idx] + right[idx]) : 0;
-          re[i] = sample * hann[i];
+          re[i] = (idx < len ? chL[idx] : 0) * hann[i];
           im[i] = 0;
         }
-
         runRadix2Fft(re, im, scanFftSize, fftTables);
+        for (let b = 0; b < binCount; b++) {
+          slicePow[b] = (re[b] * re[b] + im[b] * im[b]) * invNSq;
+        }
+
+        if (isStereo) {
+          for (let i = 0; i < scanFftSize; i++) {
+            const idx = offset + i;
+            re[i] = (idx < len ? right[idx] : 0) * hann[i];
+            im[i] = 0;
+          }
+          runRadix2Fft(re, im, scanFftSize, fftTables);
+          for (let b = 0; b < binCount; b++) {
+            const pwrR = (re[b] * re[b] + im[b] * im[b]) * invNSq;
+            if (pwrR > slicePow[b]) slicePow[b] = pwrR;
+          }
+        }
 
         let sliceMidPeak = -160;
         for (let b = 0; b < binCount; b++) {
-          const pwr = (re[b] * re[b] + im[b] * im[b]) * invNSq;
+          const pwr = slicePow[b];
           const db = pwr > 1e-14 ? 10 * Math.log10(pwr) : -140;
-          slicePow[b] = pwr;
           sliceDb[b] = db;
           if (subSlices > 1 && db > colMaxDb[b]) colMaxDb[b] = db;
           if (b >= midStart && b <= midEnd && db > sliceMidPeak) {
@@ -2014,16 +2228,19 @@
   }
 
   async function decodeAtNativeSampleRate(arrayBuffer, nativeSampleRate) {
+    // Decode at full native Hi-Res sample rate (up to 384 kHz) with zero RAM caps or downsampling.
     const preferredSr =
-      nativeSampleRate >= 8000 && nativeSampleRate <= 192000 ? nativeSampleRate : 48000;
+      nativeSampleRate >= 8000 && nativeSampleRate <= 384000 ? nativeSampleRate : 48000;
 
+    // Validate OfflineAudioContext rate support before decodeAudioData detaches the buffer
+    let offCtx;
     try {
-      const offCtx = new OfflineAudioContext(2, 1, preferredSr);
-      return await offCtx.decodeAudioData(arrayBuffer.slice(0));
+      offCtx = new OfflineAudioContext(2, 1, preferredSr);
     } catch {
-      const fallbackCtx = new OfflineAudioContext(2, 1, 48000);
-      return await fallbackCtx.decodeAudioData(arrayBuffer.slice(0));
+      offCtx = new OfflineAudioContext(2, 1, 48000);
     }
+
+    return await offCtx.decodeAudioData(arrayBuffer);
   }
 
   // Dedicated Web Worker pool for zero-lag background DSP
@@ -2161,6 +2378,8 @@
     computeGatedIntegratedLufs,
     computeLraLu,
     EbuR128Tracker,
+    computeDr14Offline,
+    Dr14Tracker,
     createKWeightingNodes,
     detectCutoffHz,
     downsampleForCanvas,

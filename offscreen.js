@@ -2,7 +2,8 @@ const AA = globalThis.AudioAnalyzer;
 
 let mediaStream = null;
 let audioCtx = null;
-let analyser = null;
+let fftAnalyserL = null;
+let fftAnalyserR = null;
 let analyserL = null;
 let analyserR = null;
 let kAnalyserL = null;
@@ -12,6 +13,8 @@ let timerId = null;
 let capturedTabId = null;
 let sampleRate = 48000;
 let freqData = null;
+let freqDataL = null;
+let freqDataR = null;
 let timeDataL = null;
 let timeDataR = null;
 let kTimeDataL = null;
@@ -38,11 +41,11 @@ let wfHistPendingBins = null;
 let wfHistLastTs = 0;
 let wfHistAccumSec = 0;
 
-// Rolling Dynamic Range, Phase Correlation & Full EBU R128 Tracker
-let smoothCrestDb = null;
+// Live DR14 (TT Dynamic Range), Phase Correlation & Full EBU R128 Tracker
 let smoothPhaseCorr = null;
 const INTERVAL_MS = 25; // Exact divisor of 100ms hop, 400ms Momentary & 3000ms Short-Term
 const ebuTracker = new AA.EbuR128Tracker(INTERVAL_MS);
+const drTracker = new AA.Dr14Tracker(INTERVAL_MS);
 
 let currentFftSize = AA.DEFAULT_FFT_SIZE;
 const TIME_FFT_SIZE = 2048;
@@ -53,8 +56,8 @@ const MAX_DB = -15;
 
 function resetSpectrum() {
   resetSeq += 1;
-  if (analyser) {
-    const bins = analyser.frequencyBinCount;
+  if (fftAnalyserL) {
+    const bins = fftAnalyserL.frequencyBinCount;
     maxHold = new Float32Array(bins).fill(-140);
     avgAccum = new Float64Array(bins);
     avgSpec = new Float32Array(bins).fill(-140);
@@ -70,9 +73,9 @@ function resetSpectrum() {
   wfHistPendingBins = null;
   wfHistLastTs = 0;
   wfHistAccumSec = 0;
-  smoothCrestDb = null;
   smoothPhaseCorr = null;
   ebuTracker.reset();
+  drTracker.reset();
 }
 
 function stopCapture() {
@@ -88,22 +91,26 @@ function stopCapture() {
     audioCtx.close().catch(() => {});
     audioCtx = null;
   }
-  analyser = null;
+  fftAnalyserL = null;
+  fftAnalyserR = null;
   analyserL = null;
   analyserR = null;
   kAnalyserL = null;
   kAnalyserR = null;
   capturedTabId = null;
   latestFrame = null;
+  freqData = null;
+  freqDataL = null;
+  freqDataR = null;
   avgAccum = null;
   avgSpec = null;
   wfHistory = [];
   wfHistPendingBins = null;
   wfHistLastTs = 0;
   wfHistAccumSec = 0;
-  smoothCrestDb = null;
   smoothPhaseCorr = null;
   ebuTracker.reset();
+  drTracker.reset();
 }
 
 function computeStereoAndEbu(bufL, bufR, kBufL, kBufR) {
@@ -140,11 +147,7 @@ function computeStereoAndEbu(bufL, bufR, kBufL, kBufR) {
   const rmsDbfs = rmsMono > 1e-7 ? 20 * Math.log10(rmsMono) : -140;
   const truePeakDbtp = tpAbs > 1e-7 ? 20 * Math.log10(tpAbs) : -140;
 
-  if (rmsDbfs > -55 && peakDbfs > -50) {
-    const instantCrest = Math.max(0, Math.min(35, peakDbfs - rmsDbfs));
-    smoothCrestDb =
-      smoothCrestDb === null ? instantCrest : smoothCrestDb + (instantCrest - smoothCrestDb) * 0.04;
-  }
+  const dr14Db = drTracker.pushStats(sumSqL / n, sumSqR / n, peakL, peakR);
 
   const denom = Math.sqrt(sumSqL * sumSqR);
   if (denom > 1e-9 && rmsDbfs > -62) {
@@ -163,7 +166,7 @@ function computeStereoAndEbu(bufL, bufR, kBufL, kBufR) {
     rmsLDbfs: Math.round(rmsLDbfs * 10) / 10,
     rmsRDbfs: Math.round(rmsRDbfs * 10) / 10,
     truePeakDbtp: Math.round(truePeakDbtp * 10) / 10,
-    crestDb: smoothCrestDb !== null ? Math.round(smoothCrestDb * 10) / 10 : null,
+    crestDb: dr14Db,
     phaseCorr: smoothPhaseCorr !== null ? Math.round(smoothPhaseCorr * 100) / 100 : null,
     ...ebu,
   };
@@ -214,10 +217,20 @@ function recordCalibratedWaterfallHistory(liveBins) {
   }
 }
 
-function analyzeTick() {
-  if (!analyser || !freqData || !maxHold) return;
+function readStereoFftMax() {
+  fftAnalyserL.getFloatFrequencyData(freqDataL);
+  fftAnalyserR.getFloatFrequencyData(freqDataR);
+  for (let i = 0; i < freqData.length; i++) {
+    const l = freqDataL[i];
+    const r = freqDataR[i];
+    freqData[i] = l > r ? l : r;
+  }
+}
 
-  analyser.getFloatFrequencyData(freqData);
+function analyzeTick() {
+  if (!fftAnalyserL || !fftAnalyserR || !freqData || !maxHold) return;
+
+  readStereoFftMax();
   if (analyserL && analyserR && timeDataL && timeDataR) {
     analyserL.getFloatTimeDomainData(timeDataL);
     analyserR.getFloatTimeDomainData(timeDataR);
@@ -314,10 +327,10 @@ function analyzeTick() {
 
 function setFftSize(newSize) {
   const valid = AA.sanitizeFftSize(newSize);
-  if (valid === currentFftSize && analyser) return currentFftSize;
+  if (valid === currentFftSize && fftAnalyserL) return currentFftSize;
   const prevFftSize = currentFftSize;
   currentFftSize = valid;
-  if (analyser) {
+  if (fftAnalyserL && fftAnalyserR) {
     const prevMaxHold = maxHold;
     let prevAvgSpec = null;
     if (avgSpec && avgAccum && activeFrames > 0) {
@@ -325,9 +338,12 @@ function setFftSize(newSize) {
       for (let i = 0; i < avgSpec.length; i++) avgSpec[i] = avgAccum[i] * invFrames;
       prevAvgSpec = avgSpec;
     }
-    analyser.fftSize = currentFftSize;
-    const newBins = analyser.frequencyBinCount;
+    fftAnalyserL.fftSize = currentFftSize;
+    fftAnalyserR.fftSize = currentFftSize;
+    const newBins = fftAnalyserL.frequencyBinCount;
     freqData = new Float32Array(newBins);
+    freqDataL = new Float32Array(newBins);
+    freqDataR = new Float32Array(newBins);
     maxHold = AA.resampleMaxHold(prevMaxHold, prevFftSize, newBins, currentFftSize);
     avgSpec = prevAvgSpec
       ? AA.resampleMaxHold(prevAvgSpec, prevFftSize, newBins, currentFftSize)
@@ -390,11 +406,6 @@ async function startCapture(tabId, streamId, requestedFftSize) {
   sampleRate = audioCtx.sampleRate;
 
   const source = audioCtx.createMediaStreamSource(mediaStream);
-
-  analyser = audioCtx.createAnalyser();
-  analyser.fftSize = currentFftSize;
-  analyser.smoothingTimeConstant = 0.0;
-  source.connect(analyser);
   source.connect(audioCtx.destination);
 
   // Explicit 2-channel upmix bus ensures Mono streams populate both L & R (Φ = +1.00)
@@ -407,12 +418,23 @@ async function startCapture(tabId, streamId, requestedFftSize) {
   // Scale time-domain window at Hi-Res sample rates (e.g. 96 kHz -> 4096 = 42.7 ms > 25 ms tick)
   const timeBufSize = sampleRate > 50000 ? 4096 : TIME_FFT_SIZE;
 
+  // True Stereo L/R split for BOTH FFT spectrum (no anti-phase cancellation) and time-domain meters
   const splitter = audioCtx.createChannelSplitter(2);
+  fftAnalyserL = audioCtx.createAnalyser();
+  fftAnalyserR = audioCtx.createAnalyser();
+  fftAnalyserL.fftSize = currentFftSize;
+  fftAnalyserR.fftSize = currentFftSize;
+  fftAnalyserL.smoothingTimeConstant = 0.0;
+  fftAnalyserR.smoothingTimeConstant = 0.0;
+
   analyserL = audioCtx.createAnalyser();
   analyserR = audioCtx.createAnalyser();
   analyserL.fftSize = timeBufSize;
   analyserR.fftSize = timeBufSize;
+
   stereoBus.connect(splitter);
+  splitter.connect(fftAnalyserL, 0);
+  splitter.connect(fftAnalyserR, 1);
   splitter.connect(analyserL, 0);
   splitter.connect(analyserR, 1);
 
@@ -430,12 +452,14 @@ async function startCapture(tabId, streamId, requestedFftSize) {
   kSplitter.connect(kAnalyserL, 0);
   kSplitter.connect(kAnalyserR, 1);
 
-  freqData = new Float32Array(analyser.frequencyBinCount);
+  const bins = fftAnalyserL.frequencyBinCount;
+  freqData = new Float32Array(bins);
+  freqDataL = new Float32Array(bins);
+  freqDataR = new Float32Array(bins);
   timeDataL = new Float32Array(timeBufSize);
   timeDataR = new Float32Array(timeBufSize);
   kTimeDataL = new Float32Array(timeBufSize);
   kTimeDataR = new Float32Array(timeBufSize);
-  const bins = analyser.frequencyBinCount;
   maxHold = new Float32Array(bins).fill(-140);
   avgAccum = new Float64Array(bins);
   avgSpec = new Float32Array(bins).fill(-140);
@@ -453,9 +477,9 @@ async function startCapture(tabId, streamId, requestedFftSize) {
   wfHistPendingBins = null;
   wfHistLastTs = 0;
   wfHistAccumSec = 0;
-  smoothCrestDb = null;
   smoothPhaseCorr = null;
   ebuTracker.reset();
+  drTracker.reset();
 
   timerId = setInterval(analyzeTick, INTERVAL_MS);
   analyzeTick();
