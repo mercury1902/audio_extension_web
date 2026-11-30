@@ -8,6 +8,7 @@ let isCapturingCurrentTab = false;
 let lastActiveSeconds = 0;
 let lastResetSeq = null;
 let spectrumScale = "lin"; // "lin" | "log"
+let channelMode = "lr";    // "lr" | "mid" | "side"
 let fullScanResult = null;
 let isScanningFull = false;
 let droppedFile = null; // Lightweight File reference (no permanent ArrayBuffer RAM retention)
@@ -659,6 +660,14 @@ function updateButtons(capturing) {
   updateStatusBar();
 }
 
+function getActiveFullScanModeData(resp) {
+  if (!resp) return null;
+  if (resp.modes && resp.modes[channelMode]) {
+    return resp.modes[channelMode];
+  }
+  return resp;
+}
+
 function evaluateVerdict(fft) {
   const verdictBox = document.getElementById("verdictBox");
 
@@ -675,7 +684,11 @@ function evaluateVerdict(fft) {
     return;
   }
 
-  const khz = fft.cutoffHz ? (fft.cutoffHz / 1000).toFixed(1) : "—";
+  const modeSrc = fft.fullScan ? getActiveFullScanModeData(fft) : fft;
+  const activeCutoff = modeSrc?.cutoffHz ?? fft.cutoffHz;
+  const activeBrickwall = Boolean(modeSrc?.isBrickwall ?? fft.isBrickwall);
+  const khz = activeCutoff ? (activeCutoff / 1000).toFixed(1) : "—";
+  const modeTag = channelMode !== "lr" ? `[${channelMode.toUpperCase()}] ` : "";
   const drPart = fft.crestDb != null ? `DR ${fft.crestDb.toFixed(1)}` : "DR —";
   const lufsVal = fft.integratedLufs ?? fft.momentaryLufs;
   const lufsPart = lufsVal != null ? ` | ${lufsVal.toFixed(1)} LUFS` : "";
@@ -701,25 +714,31 @@ function evaluateVerdict(fft) {
     (reportedKbps > 0 && reportedKbps < 500 && !isKnownLosslessCodec(layer1Codec));
   const layer1Lossless =
     isKnownLosslessCodec(layer1Codec) || reportedKbps >= 500;
+  if (channelMode === "side" && !activeCutoff) {
+    verdictBox.className = "verdict";
+    verdictBox.textContent = `[SIDE] Mono / No stereo difference signal | ${drPart}${lufsPart}${lraPart}${plrPart}${tpPart}${bitPart}`;
+    return;
+  }
+
   const spectralLossless =
-    fft.cutoffHz >= 21300 || (fft.cutoffHz >= 20800 && !fft.isBrickwall);
+    activeCutoff >= 21300 || (activeCutoff >= 20800 && !activeBrickwall);
 
   if (isZeroPadded) {
     verdictBox.className = "verdict warn";
   } else if (!layer1Lossy && spectralLossless) {
     verdictBox.className = "verdict good";
-  } else if (fft.cutoffHz >= 19000) {
-    if (layer1Lossless && fft.cutoffHz < 20500) {
+  } else if (activeCutoff >= 19000) {
+    if (layer1Lossless && activeCutoff < 20500) {
       verdictBox.className = "verdict warn";
     } else {
       verdictBox.className = "verdict ok";
     }
-  } else if (fft.cutoffHz >= 17000) {
+  } else if (activeCutoff >= 17000) {
     verdictBox.className = layer1Lossless ? "verdict fake" : "verdict warn";
   } else {
     verdictBox.className = "verdict fake";
   }
-  verdictBox.textContent = `~${khz} kHz | ${drPart}${lufsPart}${lraPart}${plrPart}${tpPart}${bitPart}`;
+  verdictBox.textContent = `${modeTag}~${khz} kHz | ${drPart}${lufsPart}${lraPart}${plrPart}${tpPart}${bitPart}`;
 }
 
 function drawSpectrumFrame(nyquist, liveBins, maxBins, caps, cutoffHz) {
@@ -1256,11 +1275,18 @@ function drawWaterfallFrame(nyquist, cutoffHz) {
 function renderFullScanSnapshot() {
   if (!fullScanResult) return;
   const r = fullScanResult;
+  const m = getActiveFullScanModeData(r);
   const nyquist = r.nyquist || 24000;
-  const live = spectrumScale === "log" ? r.logLiveBins : r.liveBins;
-  const max = spectrumScale === "log" ? r.logMaxBins : r.maxBins;
+  const live = spectrumScale === "log" ? m.logLiveBins : m.liveBins;
+  const max = spectrumScale === "log" ? m.logMaxBins : m.maxBins;
 
-  drawSpectrumFrame(nyquist, live, max, null, r.cutoffHz);
+  document.getElementById("cutoffVal").textContent = m.cutoffHz
+    ? `~${(m.cutoffHz / 1000).toFixed(1)} kHz`
+    : channelMode === "side"
+    ? "No Side"
+    : "—";
+
+  drawSpectrumFrame(nyquist, live, max, null, m.cutoffHz);
   drawStereoPhaseMeter({
     peakL: r.peakLDbfs ?? -100,
     peakR: r.peakRDbfs ?? -100,
@@ -1277,12 +1303,13 @@ function renderFullScanSnapshot() {
     isFull: true,
   });
   updateEbuStrip(r, true);
-  drawWaterfallFrame(nyquist, r.cutoffHz);
+  drawWaterfallFrame(nyquist, m.cutoffHz);
 }
 
 function redrawWaterfallIdleIfNeeded() {
   if (fullScanResult) {
-    drawWaterfallFrame(fullScanResult.nyquist || 24000, fullScanResult.cutoffHz);
+    const m = getActiveFullScanModeData(fullScanResult);
+    drawWaterfallFrame(fullScanResult.nyquist || 24000, m?.cutoffHz ?? null);
   } else if (!rafId) {
     const nyquist = targetFft?.nyquist || (latestSampleRate ? latestSampleRate / 2 : 24000);
     drawWaterfallFrame(nyquist, smoothCutoffHz);
@@ -1499,6 +1526,8 @@ function ingestFftFrame(fft, isInitialState = false) {
     lastDomUpdateTs = now;
     document.getElementById("cutoffVal").textContent = fft.cutoffHz
       ? `~${(fft.cutoffHz / 1000).toFixed(1)} kHz`
+      : channelMode === "side" && (fft.activeSeconds || 0) >= 4.5
+      ? "No Side"
       : "Measuring...";
     document.getElementById("sampleTimeVal").textContent = `${(fft.activeSeconds || 0).toFixed(1)}s`;
     document.getElementById("srVal").textContent = `${(latestSampleRate / 1000).toFixed(1)} kHz`;
@@ -1607,7 +1636,8 @@ function applyFullScanResultToPopup(resp, isDroppedFile = false) {
     `${formatDuration(resp.duration)} (${resp.scanMs}ms)`;
   document.getElementById("srVal").textContent = `${(resp.sampleRate / 1000).toFixed(1)} kHz`;
 
-  loadFullScanWaterfall(resp.wfCols);
+  const m = getActiveFullScanModeData(resp);
+  loadFullScanWaterfall(m?.wfCols || resp.wfCols);
   renderFullScanSnapshot();
   evaluateVerdict(resp);
   updateCopySpecVisibility();
@@ -1774,6 +1804,75 @@ document.getElementById("btnCopySpec").addEventListener("click", async () => {
   }
 });
 
+function updateChannelModeButtons() {
+  const btns = document.querySelectorAll("[data-pop-ch]");
+  for (const b of btns) {
+    b.classList.toggle("active", b.dataset.popCh === channelMode);
+  }
+}
+
+function setChannelMode(mode, persist = true) {
+  channelMode = AA.sanitizeChannelMode(mode);
+  updateChannelModeButtons();
+  if (persist) AA.savePrefs({ channelMode });
+  smoothLive = null;
+  smoothMax = null;
+  peakCaps = null;
+  smoothCutoffHz = null;
+
+  if (fullScanResult) {
+    const m = getActiveFullScanModeData(fullScanResult);
+    loadFullScanWaterfall(m?.wfCols || fullScanResult.wfCols);
+    renderFullScanSnapshot();
+    evaluateVerdict(fullScanResult);
+    return;
+  }
+
+  if (isCapturingCurrentTab) {
+    chrome.runtime.sendMessage(
+      { target: "background", type: "SET_CHANNEL_MODE", channelMode },
+      () => {
+        chrome.runtime.sendMessage(
+          { target: "background", type: "GET_FFT_STATE" },
+          (state) => {
+            if (chrome.runtime.lastError) return;
+            if (state?.capturing && Array.isArray(state.wfHistory)) {
+              hydrateWaterfall(state.wfHistory);
+            }
+          }
+        );
+      }
+    );
+  }
+}
+
+(function mountPopupChannelToggle() {
+  const linBtn = document.getElementById("btnScaleLin");
+  const segGroup = linBtn?.parentElement;
+  const headEl = segGroup?.parentElement;
+  if (!headEl) return;
+
+  const wrap = document.createElement("div");
+  wrap.style.cssText = "display:inline-flex;align-items:center;gap:4px;";
+
+  const chGroup = document.createElement("div");
+  chGroup.className = "seg-group";
+  chGroup.title = "Channel Matrix: L/R Stereo Max, MID (L+R), SIDE (L-R)";
+  chGroup.innerHTML = `
+    <button class="seg-btn active" data-pop-ch="lr">L/R</button>
+    <button class="seg-btn" data-pop-ch="mid">MID</button>
+    <button class="seg-btn" data-pop-ch="side">SIDE</button>
+  `;
+  chGroup.addEventListener("click", (e) => {
+    const btn = e.target.closest("button[data-pop-ch]");
+    if (btn) setChannelMode(btn.dataset.popCh, true);
+  });
+
+  headEl.insertBefore(wrap, segGroup);
+  wrap.appendChild(chGroup);
+  wrap.appendChild(segGroup);
+})();
+
 document.getElementById("btnScaleLin").addEventListener("click", () => setSpectrumScale("lin", true));
 document.getElementById("btnScaleLog").addEventListener("click", () => setSpectrumScale("log", true));
 
@@ -1872,6 +1971,7 @@ async function init() {
   document.getElementById("wfPaletteSelect").value = wfPaletteName;
   document.getElementById("wfFloorSelect").value = String(wfMinDb);
   setSpectrumScale(prefs.spectrumScale, false);
+  setChannelMode(prefs.channelMode, false);
 
   drawIdleState();
 

@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "Audio Bitrate Probe",
-  "version": "1.1.0",
-  "description": "Real-time & offline audio analyzer: MSE/Direct/HLS/Local bitrate, binary codec & metadata parser, zero-pad bit-depth check, EBU R128 loudness + DR14, stereo L/R FFT & Spek waterfall.",
+  "version": "1.2.0",
+  "description": "Real-time & offline audio analyzer: MSE/Direct/HLS/Local bitrate, binary codec & metadata parser, zero-pad bit-depth check, EBU R128 + DR14, Stereo L/R + Mid/Side FFT, Spek waterfall & Compare A/B.",
   "permissions": [
     "storage",
     "tabCapture",

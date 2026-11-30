@@ -17,16 +17,23 @@
     wfPaletteName: "inferno",
     wfMinDb: -105,
     spectrumScale: "lin",
+    channelMode: "lr",
     onlyAudible: false,
   };
 
   const VALID_PALETTES = new Set(["inferno", "foobar", "spek", "viridis", "mono"]);
   const VALID_FLOORS = new Set([-90, -105, -120]);
+  const VALID_CHANNEL_MODES = new Set(["lr", "mid", "side"]);
   const utf8Decoder = typeof TextDecoder !== "undefined" ? new TextDecoder("utf-8") : null;
 
   function sanitizeFftSize(val) {
     const n = Number(val);
     return VALID_FFT_SIZES.has(n) ? n : DEFAULT_FFT_SIZE;
+  }
+
+  function sanitizeChannelMode(val) {
+    const m = String(val || "").toLowerCase();
+    return VALID_CHANNEL_MODES.has(m) ? m : "lr";
   }
 
   function sanitizePrefs(raw) {
@@ -36,6 +43,7 @@
       wfPaletteName: VALID_PALETTES.has(src.wfPaletteName) ? src.wfPaletteName : "inferno",
       wfMinDb: VALID_FLOORS.has(Number(src.wfMinDb)) ? Number(src.wfMinDb) : -105,
       spectrumScale: src.spectrumScale === "log" ? "log" : "lin",
+      channelMode: sanitizeChannelMode(src.channelMode),
       onlyAudible: Boolean(src.onlyAudible),
     };
   }
@@ -2064,22 +2072,47 @@
 
     if (onProgress) onProgress(58, `FFT ${scanFftSize}-pt`);
 
-    // Pass 2: 540-column x 204-bin Full-Track FFT Spectrogram + Max-Hold + Average Spectrum
+    // Pass 2: 540-column x 204-bin Full-Track Stereo L/R + Mid/Side FFT Spectrogram & Spectra
     const NUM_COLS = 540;
     const WF_BINS = 204;
     const SPECTRUM_BINS = 128;
     const binCount = scanFftSize >> 1;
-    const fullMaxHold = new Float32Array(binCount).fill(-140);
-    const fullAvgAccum = new Float64Array(binCount);    // dB mean for intermittent-clipping rejection in cutoff
-    const fullPowerAccum = new Float64Array(binCount);  // Linear RMS power mean for accurate visual spectrum bars
+
+    const fullMaxHoldLR = new Float32Array(binCount).fill(-140);
+    const fullMaxHoldMid = new Float32Array(binCount).fill(-140);
+    const fullMaxHoldSide = new Float32Array(binCount).fill(-140);
+
+    const fullAvgAccumLR = new Float64Array(binCount);
+    const fullAvgAccumMid = new Float64Array(binCount);
+    const fullAvgAccumSide = new Float64Array(binCount);
+
+    const fullPowerAccumLR = new Float64Array(binCount);
+    const fullPowerAccumMid = new Float64Array(binCount);
+    const fullPowerAccumSide = new Float64Array(binCount);
+
     let activeSlices = 0;
 
-    const re = new Float32Array(scanFftSize);
-    const im = new Float32Array(scanFftSize);
-    const sliceDb = new Float32Array(binCount);
-    const slicePow = new Float64Array(binCount);
-    const colMaxDb = new Float32Array(binCount);
-    const wfCols = new Array(NUM_COLS);
+    const reL = new Float32Array(scanFftSize);
+    const imL = new Float32Array(scanFftSize);
+    const reR = isStereo ? new Float32Array(scanFftSize) : null;
+    const imR = isStereo ? new Float32Array(scanFftSize) : null;
+
+    const sliceDbLR = new Float32Array(binCount);
+    const sliceDbMid = new Float32Array(binCount);
+    const sliceDbSide = new Float32Array(binCount);
+
+    const slicePowLR = new Float64Array(binCount);
+    const slicePowMid = new Float64Array(binCount);
+    const slicePowSide = new Float64Array(binCount);
+
+    const colMaxDbLR = new Float32Array(binCount);
+    const colMaxDbMid = new Float32Array(binCount);
+    const colMaxDbSide = new Float32Array(binCount);
+
+    const wfColsLR = new Array(NUM_COLS);
+    const wfColsMid = new Array(NUM_COLS);
+    const wfColsSide = new Array(NUM_COLS);
+
     const invN = 1 / scanFftSize;
     const invNSq = invN * invN;
     const hann = fftTables.hann;
@@ -2092,60 +2125,108 @@
     const subSlices = scanFftSize <= 1024 ? 3 : scanFftSize <= 2048 ? 2 : 1;
 
     for (let c = 0; c < NUM_COLS; c++) {
-      if (subSlices > 1) colMaxDb.fill(-140);
+      if (subSlices > 1) {
+        colMaxDbLR.fill(-140);
+        colMaxDbMid.fill(-140);
+        colMaxDbSide.fill(-140);
+      }
 
       for (let s = 0; s < subSlices; s++) {
         const frac = (c + (s + 0.5) / subSlices) / NUM_COLS;
         const offset = Math.max(0, Math.min(maxStart, Math.floor(frac * Math.max(1, maxStart))));
 
-        // True Stereo L/R FFT: run L and R independently and take max(pwrL, pwrR) per bin
-        // so anti-phase stereo highs (wide hi-hats, reverb, Haas synths) are never cancelled.
         for (let i = 0; i < scanFftSize; i++) {
           const idx = offset + i;
-          re[i] = (idx < len ? chL[idx] : 0) * hann[i];
-          im[i] = 0;
+          reL[i] = (idx < len ? chL[idx] : 0) * hann[i];
+          imL[i] = 0;
         }
-        runRadix2Fft(re, im, scanFftSize, fftTables);
-        for (let b = 0; b < binCount; b++) {
-          slicePow[b] = (re[b] * re[b] + im[b] * im[b]) * invNSq;
-        }
+        runRadix2Fft(reL, imL, scanFftSize, fftTables);
 
         if (isStereo) {
           for (let i = 0; i < scanFftSize; i++) {
             const idx = offset + i;
-            re[i] = (idx < len ? right[idx] : 0) * hann[i];
-            im[i] = 0;
+            reR[i] = (idx < len ? right[idx] : 0) * hann[i];
+            imR[i] = 0;
           }
-          runRadix2Fft(re, im, scanFftSize, fftTables);
+          runRadix2Fft(reR, imR, scanFftSize, fftTables);
+
+          // Exact linear complex Mid = 0.5*(L+R) & Side = 0.5*(L-R) derived directly from L/R FFTs
           for (let b = 0; b < binCount; b++) {
-            const pwrR = (re[b] * re[b] + im[b] * im[b]) * invNSq;
-            if (pwrR > slicePow[b]) slicePow[b] = pwrR;
+            const lRe = reL[b];
+            const lIm = imL[b];
+            const rRe = reR[b];
+            const rIm = imR[b];
+
+            const pwrL = (lRe * lRe + lIm * lIm) * invNSq;
+            const pwrR = (rRe * rRe + rIm * rIm) * invNSq;
+            slicePowLR[b] = pwrL > pwrR ? pwrL : pwrR;
+
+            const mRe = 0.5 * (lRe + rRe);
+            const mIm = 0.5 * (lIm + rIm);
+            slicePowMid[b] = (mRe * mRe + mIm * mIm) * invNSq;
+
+            const sRe = 0.5 * (lRe - rRe);
+            const sIm = 0.5 * (lIm - rIm);
+            slicePowSide[b] = (sRe * sRe + sIm * sIm) * invNSq;
+          }
+        } else {
+          for (let b = 0; b < binCount; b++) {
+            const pwr = (reL[b] * reL[b] + imL[b] * imL[b]) * invNSq;
+            slicePowLR[b] = pwr;
+            slicePowMid[b] = pwr;
+            slicePowSide[b] = 0;
           }
         }
 
         let sliceMidPeak = -160;
         for (let b = 0; b < binCount; b++) {
-          const pwr = slicePow[b];
-          const db = pwr > 1e-14 ? 10 * Math.log10(pwr) : -140;
-          sliceDb[b] = db;
-          if (subSlices > 1 && db > colMaxDb[b]) colMaxDb[b] = db;
-          if (b >= midStart && b <= midEnd && db > sliceMidPeak) {
-            sliceMidPeak = db;
+          const pLR = slicePowLR[b];
+          const pM = slicePowMid[b];
+          const pS = slicePowSide[b];
+
+          const dbLR = pLR > 1e-14 ? 10 * Math.log10(pLR) : -140;
+          const dbM = pM > 1e-14 ? 10 * Math.log10(pM) : -140;
+          const dbS = pS > 1e-14 ? 10 * Math.log10(pS) : -140;
+
+          sliceDbLR[b] = dbLR;
+          sliceDbMid[b] = dbM;
+          sliceDbSide[b] = dbS;
+
+          if (subSlices > 1) {
+            if (dbLR > colMaxDbLR[b]) colMaxDbLR[b] = dbLR;
+            if (dbM > colMaxDbMid[b]) colMaxDbMid[b] = dbM;
+            if (dbS > colMaxDbSide[b]) colMaxDbSide[b] = dbS;
+          }
+          if (b >= midStart && b <= midEnd && dbLR > sliceMidPeak) {
+            sliceMidPeak = dbLR;
           }
         }
 
         if (sliceMidPeak > -64) {
           activeSlices += 1;
           for (let b = 0; b < binCount; b++) {
-            const db = sliceDb[b];
-            if (db > fullMaxHold[b]) fullMaxHold[b] = db;
-            fullAvgAccum[b] += db;
-            fullPowerAccum[b] += slicePow[b];
+            const dbLR = sliceDbLR[b];
+            const dbM = sliceDbMid[b];
+            const dbS = sliceDbSide[b];
+
+            if (dbLR > fullMaxHoldLR[b]) fullMaxHoldLR[b] = dbLR;
+            if (dbM > fullMaxHoldMid[b]) fullMaxHoldMid[b] = dbM;
+            if (dbS > fullMaxHoldSide[b]) fullMaxHoldSide[b] = dbS;
+
+            fullAvgAccumLR[b] += dbLR;
+            fullAvgAccumMid[b] += dbM;
+            fullAvgAccumSide[b] += dbS;
+
+            fullPowerAccumLR[b] += slicePowLR[b];
+            fullPowerAccumMid[b] += slicePowMid[b];
+            fullPowerAccumSide[b] += slicePowSide[b];
           }
         }
       }
 
-      wfCols[c] = downsampleForCanvas(subSlices > 1 ? colMaxDb : sliceDb, WF_BINS);
+      wfColsLR[c] = downsampleForCanvas(subSlices > 1 ? colMaxDbLR : sliceDbLR, WF_BINS);
+      wfColsMid[c] = downsampleForCanvas(subSlices > 1 ? colMaxDbMid : sliceDbMid, WF_BINS);
+      wfColsSide[c] = downsampleForCanvas(subSlices > 1 ? colMaxDbSide : sliceDbSide, WF_BINS);
 
       if (onProgress && c > 0 && c % 45 === 0) {
         const pct = Math.min(97, 58 + Math.round((c / NUM_COLS) * 39));
@@ -2153,21 +2234,36 @@
       }
     }
 
-    const fullAvgSpec = new Float32Array(binCount);
-    const fullRmsSpec = new Float32Array(binCount);
-    if (activeSlices > 0) {
-      const invSlices = 1 / activeSlices;
-      for (let b = 0; b < binCount; b++) {
-        fullAvgSpec[b] = fullAvgAccum[b] * invSlices;
-        const avgPwr = fullPowerAccum[b] * invSlices;
-        fullRmsSpec[b] = avgPwr > 1e-14 ? 10 * Math.log10(avgPwr) : -140;
+    const buildModeBundle = (maxHoldArr, avgAccumArr, powAccumArr, wfColsArr) => {
+      const avgSpecArr = new Float32Array(binCount);
+      const rmsSpecArr = new Float32Array(binCount);
+      if (activeSlices > 0) {
+        const invSlices = 1 / activeSlices;
+        for (let b = 0; b < binCount; b++) {
+          avgSpecArr[b] = avgAccumArr[b] * invSlices;
+          const avgPwr = powAccumArr[b] * invSlices;
+          rmsSpecArr[b] = avgPwr > 1e-14 ? 10 * Math.log10(avgPwr) : -140;
+        }
+      } else {
+        avgSpecArr.fill(-140);
+        rmsSpecArr.fill(-140);
       }
-    } else {
-      fullAvgSpec.fill(-140);
-      fullRmsSpec.fill(-140);
-    }
+      const cRes = detectCutoffHz(maxHoldArr, sr, scanFftSize, avgSpecArr);
+      return {
+        cutoffHz: cRes.cutoffHz,
+        isBrickwall: cRes.isBrickwall,
+        refDb: cRes.refDb,
+        liveBins: downsampleForCanvas(rmsSpecArr, SPECTRUM_BINS),
+        maxBins: downsampleForCanvas(maxHoldArr, SPECTRUM_BINS),
+        logLiveBins: computeLog31Bins(rmsSpecArr, sr, scanFftSize),
+        logMaxBins: computeLog31Bins(maxHoldArr, sr, scanFftSize),
+        wfCols: wfColsArr,
+      };
+    };
 
-    const cutoffRes = detectCutoffHz(fullMaxHold, sr, scanFftSize, fullAvgSpec);
+    const modeLR = buildModeBundle(fullMaxHoldLR, fullAvgAccumLR, fullPowerAccumLR, wfColsLR);
+    const modeMid = buildModeBundle(fullMaxHoldMid, fullAvgAccumMid, fullPowerAccumMid, wfColsMid);
+    const modeSide = buildModeBundle(fullMaxHoldSide, fullAvgAccumSide, fullPowerAccumSide, wfColsSide);
     const scanMs = Math.round(performance.now() - t0);
     const avgKbps = duration > 0.2 ? Math.round((fileBytes * 8) / duration / 1000) : 0;
     const r1 = (v) => (v !== null && Number.isFinite(v) ? Math.round(v * 10) / 10 : null);
@@ -2201,13 +2297,19 @@
       duration: Number(duration.toFixed(2)),
       activeSeconds: Number(duration.toFixed(1)),
       scanMs,
-      cutoffHz: cutoffRes.cutoffHz,
-      isBrickwall: cutoffRes.isBrickwall,
-      liveBins: downsampleForCanvas(fullRmsSpec, SPECTRUM_BINS),
-      maxBins: downsampleForCanvas(fullMaxHold, SPECTRUM_BINS),
-      logLiveBins: computeLog31Bins(fullRmsSpec, sr, scanFftSize),
-      logMaxBins: computeLog31Bins(fullMaxHold, sr, scanFftSize),
-      wfCols,
+      cutoffHz: modeLR.cutoffHz,
+      isBrickwall: modeLR.isBrickwall,
+      refDb: modeLR.refDb,
+      liveBins: modeLR.liveBins,
+      maxBins: modeLR.maxBins,
+      logLiveBins: modeLR.logLiveBins,
+      logMaxBins: modeLR.logMaxBins,
+      wfCols: modeLR.wfCols,
+      modes: {
+        lr: modeLR,
+        mid: modeMid,
+        side: modeSide,
+      },
       peakDbfs: r1(peakDbfs),
       rmsDbfs: r1(rmsDbfs),
       peakLDbfs: r1(peakLDbfs),
@@ -2362,9 +2464,11 @@
   globalThis.AudioAnalyzer = {
     DEFAULT_FFT_SIZE,
     VALID_FFT_SIZES,
+    VALID_CHANNEL_MODES,
     ISO_31_BANDS,
     DEFAULT_PREFS,
     sanitizeFftSize,
+    sanitizeChannelMode,
     sanitizePrefs,
     loadPrefs,
     savePrefs,

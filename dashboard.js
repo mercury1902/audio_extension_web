@@ -287,7 +287,7 @@ function updateBottomStatusBar() {
   const firstProbe = probes.values().next().value;
   const fftLabel = firstProbe ? `${firstProbe.fftSize}-pt` : `${DEFAULT_FFT_SIZE}-pt`;
   document.getElementById("dashStatusRight").textContent =
-    `Stereo L/R FFT ${fftLabel} | ${srText} | EBU R128 + DR14 | Zero-Pad Check | Spek Waterfall`;
+    `Stereo L/R + M/S FFT ${fftLabel} | ${srText} | EBU R128 + DR14 | Compare A/B`;
 }
 
 // ---------- SpectralProbe ----------
@@ -304,11 +304,14 @@ class SpectralProbe {
     this.rawLabel = options.rawLabel || "Tab audio";
     this.linkedTabId = options.linkedTabId ?? null;
     this.spectrumScale = options.spectrumScale || userPrefs.spectrumScale || "lin";
+    this.channelMode = AA.sanitizeChannelMode(options.channelMode || userPrefs.channelMode || "lr");
 
     this.stream = options.stream || null;
     this.audioNodes = options.audioNodes || [];
     this.fftAnalyserL = options.fftAnalyserL || null;
     this.fftAnalyserR = options.fftAnalyserR || null;
+    this.fftAnalyserM = options.fftAnalyserM || null;
+    this.fftAnalyserS = options.fftAnalyserS || null;
     this.analyserL = options.analyserL || null;
     this.analyserR = options.analyserR || null;
     this.kAnalyserL = options.kAnalyserL || null;
@@ -319,18 +322,14 @@ class SpectralProbe {
     if (this.fftAnalyserL && this.fftAnalyserR) {
       const bins = this.fftAnalyserL.frequencyBinCount;
       const tSize = options.timeFftSize || TIME_FFT_SIZE;
-      this.freqData = new Float32Array(bins);
-      this.freqDataL = new Float32Array(bins);
-      this.freqDataR = new Float32Array(bins);
+      this._initLocalModeBuffers(bins);
       this.timeDataL = new Float32Array(tSize);
       this.timeDataR = new Float32Array(tSize);
       this.kTimeDataL = new Float32Array(tSize);
       this.kTimeDataR = new Float32Array(tSize);
-      this.maxHold = new Float32Array(bins).fill(-140);
-      this.avgAccum = new Float64Array(bins);
-      this.avgSpec = new Float32Array(bins).fill(-140);
     } else {
       this.freqData = null;
+      this.freqDataByMode = null;
       this.freqDataL = null;
       this.freqDataR = null;
       this.timeDataL = null;
@@ -338,8 +337,11 @@ class SpectralProbe {
       this.kTimeDataL = null;
       this.kTimeDataR = null;
       this.maxHold = null;
+      this.maxHoldByMode = null;
       this.avgAccum = null;
+      this.avgAccumByMode = null;
       this.avgSpec = null;
+      this.avgSpecByMode = null;
     }
 
     this.totalFrames = 0;
@@ -399,9 +401,15 @@ class SpectralProbe {
     this.wfColImg = this.wfCtx.createImageData(1, WF_HEIGHT);
     this.wfFullImg = this.wfCtx.createImageData(WF_WIDTH, WF_HEIGHT);
     this.wfDbBuffer = new Float32Array(WF_WIDTH * WF_HEIGHT).fill(-140);
+    this.wfDbBufferByMode = {
+      lr: this.wfDbBuffer,
+      mid: new Float32Array(WF_WIDTH * WF_HEIGHT).fill(-140),
+      side: new Float32Array(WF_WIDTH * WF_HEIGHT).fill(-140),
+    };
     this.wfColRaw = new Float32Array(WF_HEIGHT);
     this.wfWriteCol = 0; // Circular ring-buffer head
     this.wfPendingBins = null;
+    this.wfPendingByMode = { lr: null, mid: null, side: null };
     this.wfAccumSec = 0;
     this.wfHasData = false;
     this.wfPaletteName = options.wfPaletteName || userPrefs.wfPaletteName || "inferno";
@@ -455,6 +463,7 @@ class SpectralProbe {
               ? ""
               : `<select class="probe-link-select js-link-select" title="Link to a tab to display track name & cross-check Layer 1 bitrate"></select>`
           }
+          <button class="btn-ghost btn-sm js-probe-cmp" title="Select probe for A/B spectrum & delta comparison">Compare A/B</button>
           <button class="btn-ghost btn-sm js-probe-copy" title="Copy forensic audio spec summary to clipboard">Copy Spec</button>
           ${this.isFullScan ? "" : `<button class="btn-ghost btn-sm js-probe-reset">Reset</button>`}
           <button class="btn-danger btn-sm js-probe-stop">${this.isFullScan ? "Close" : "Stop"}</button>
@@ -466,9 +475,16 @@ class SpectralProbe {
           <div class="chart-pane">
             <div class="chart-pane-head">
               <span>Spectrum (FFT + Max-Hold)</span>
-              <div class="seg-group" title="Switch frequency axis scale">
-                <button class="seg-btn active js-scale-lin">LIN</button>
-                <button class="seg-btn js-scale-log">LOG</button>
+              <div style="display:inline-flex;align-items:center;gap:5px;">
+                <div class="seg-group" title="Channel Matrix: L/R Stereo Max, MID (L+R), SIDE (L-R)">
+                  <button class="seg-btn active js-ch-lr">L/R</button>
+                  <button class="seg-btn js-ch-mid">MID</button>
+                  <button class="seg-btn js-ch-side">SIDE</button>
+                </div>
+                <div class="seg-group" title="Switch frequency axis scale">
+                  <button class="seg-btn active js-scale-lin">LIN</button>
+                  <button class="seg-btn js-scale-log">LOG</button>
+                </div>
               </div>
             </div>
             <canvas class="probe-canvas js-bar-canvas" width="540" height="182"></canvas>
@@ -525,6 +541,10 @@ class SpectralProbe {
     this.nameEl = el.querySelector(".js-probe-name");
     this.wfTitleEl = el.querySelector(".js-wf-title");
     this.linkSelectEl = el.querySelector(".js-link-select");
+    this.cmpBtn = el.querySelector(".js-probe-cmp");
+    this.btnChLr = el.querySelector(".js-ch-lr");
+    this.btnChMid = el.querySelector(".js-ch-mid");
+    this.btnChSide = el.querySelector(".js-ch-side");
     this.btnLin = el.querySelector(".js-scale-lin");
     this.btnLog = el.querySelector(".js-scale-log");
     this.barCanvas = el.querySelector(".js-bar-canvas");
@@ -560,10 +580,19 @@ class SpectralProbe {
       });
     }
 
+    this._syncChannelModeButtons();
+    this.btnChLr.addEventListener("click", () => this.setChannelMode("lr"));
+    this.btnChMid.addEventListener("click", () => this.setChannelMode("mid"));
+    this.btnChSide.addEventListener("click", () => this.setChannelMode("side"));
+
     this.btnLin.classList.toggle("active", this.spectrumScale === "lin");
     this.btnLog.classList.toggle("active", this.spectrumScale === "log");
     this.btnLin.addEventListener("click", () => this.setSpectrumScale("lin"));
     this.btnLog.addEventListener("click", () => this.setSpectrumScale("log"));
+
+    if (this.cmpBtn) {
+      this.cmpBtn.addEventListener("click", () => toggleProbeInCompare(this.id));
+    }
 
     this.wfPaletteSelect = el.querySelector(".js-wf-palette");
     this.wfPaletteSelect.value = this.wfPaletteName;
@@ -647,6 +676,122 @@ class SpectralProbe {
     });
   }
 
+  _initLocalModeBuffers(bins) {
+    this.freqDataByMode = {
+      lr: new Float32Array(bins),
+      mid: new Float32Array(bins),
+      side: new Float32Array(bins),
+    };
+    this.freqDataL = new Float32Array(bins);
+    this.freqDataR = new Float32Array(bins);
+    this.maxHoldByMode = {
+      lr: new Float32Array(bins).fill(-140),
+      mid: new Float32Array(bins).fill(-140),
+      side: new Float32Array(bins).fill(-140),
+    };
+    this.avgAccumByMode = {
+      lr: new Float64Array(bins),
+      mid: new Float64Array(bins),
+      side: new Float64Array(bins),
+    };
+    this.avgSpecByMode = {
+      lr: new Float32Array(bins).fill(-140),
+      mid: new Float32Array(bins).fill(-140),
+      side: new Float32Array(bins).fill(-140),
+    };
+    this.freqData = this.freqDataByMode[this.channelMode];
+    this.maxHold = this.maxHoldByMode[this.channelMode];
+    this.avgAccum = this.avgAccumByMode[this.channelMode];
+    this.avgSpec = this.avgSpecByMode[this.channelMode];
+  }
+
+  _syncChannelModeButtons() {
+    if (!this.btnChLr) return;
+    this.btnChLr.classList.toggle("active", this.channelMode === "lr");
+    this.btnChMid.classList.toggle("active", this.channelMode === "mid");
+    this.btnChSide.classList.toggle("active", this.channelMode === "side");
+  }
+
+  getFullScanModeData() {
+    if (!this.fullScanData) return null;
+    if (this.fullScanData.modes && this.fullScanData.modes[this.channelMode]) {
+      return this.fullScanData.modes[this.channelMode];
+    }
+    return this.fullScanData;
+  }
+
+  setChannelMode(mode, syncCompare = true) {
+    const valid = AA.sanitizeChannelMode(mode);
+    this.channelMode = valid;
+    userPrefs.channelMode = valid;
+    AA.savePrefs({ channelMode: valid });
+    this._syncChannelModeButtons();
+
+    this.smoothLive = null;
+    this.smoothMax = null;
+    this.peakCaps = null;
+    this.smoothCutoffHz = null;
+
+    if (this.isFullScan && this.fullScanData) {
+      const m = this.getFullScanModeData();
+      this.cutoffHz = m?.cutoffHz ?? null;
+      this.smoothCutoffHz = m?.cutoffHz ?? null;
+      this.isBrickwall = Boolean(m?.isBrickwall);
+      this.loadFullScanWaterfall(m?.wfCols || this.fullScanData.wfCols);
+      this.updateTextUi();
+      this.renderFullScanStatic();
+      if (syncCompare && isProbeInCompare(this.id)) renderComparePanel(true);
+      return;
+    }
+
+    if (this.isRemote) {
+      chrome.runtime.sendMessage(
+        { target: "background", type: "SET_CHANNEL_MODE", channelMode: valid },
+        () => {
+          chrome.runtime.sendMessage(
+            { target: "background", type: "GET_FFT_STATE" },
+            (state) => {
+              if (chrome.runtime.lastError) return;
+              if (state?.capturing && Array.isArray(state.wfHistory)) {
+                this.hydrateWaterfall(state.wfHistory);
+              }
+            }
+          );
+        }
+      );
+      if (syncCompare && isProbeInCompare(this.id)) renderComparePanel(true);
+      return;
+    }
+
+    if (this.freqDataByMode && this.maxHoldByMode) {
+      this.freqData = this.freqDataByMode[valid];
+      this.maxHold = this.maxHoldByMode[valid];
+      this.avgAccum = this.avgAccumByMode[valid];
+      this.avgSpec = this.avgSpecByMode[valid];
+      this.wfDbBuffer = this.wfDbBufferByMode[valid];
+      this.wfPendingBins = this.wfPendingByMode[valid];
+      this.repaintWaterfallFromDbBuffer();
+
+      if (this.avgSpec && this.avgAccum && this.activeFrames > 0) {
+        const invFrames = 1 / this.activeFrames;
+        for (let i = 0; i < this.avgSpec.length; i++) {
+          this.avgSpec[i] = this.avgAccum[i] * invFrames;
+        }
+      }
+      const res = detectCutoffHz(
+        this.maxHold,
+        this.sampleRate,
+        this.fftSize,
+        this.activeFrames > 0 ? this.avgSpec : null
+      );
+      this.cutoffHz = res.cutoffHz;
+      this.smoothCutoffHz = res.cutoffHz;
+      this.isBrickwall = res.isBrickwall;
+      this.updateTextUi();
+    }
+    if (syncCompare && isProbeInCompare(this.id)) renderComparePanel(true);
+  }
+
   setFftSize(newSize) {
     const valid = sanitizeFftSize(newSize);
     const prevFftSize = this.fftSize;
@@ -675,31 +820,38 @@ class SpectralProbe {
       return;
     }
 
-    if (this.fftAnalyserL && this.fftAnalyserR) {
-      const prevMaxHold = this.maxHold;
-      let prevAvgSpec = null;
-      if (this.avgSpec && this.avgAccum && this.activeFrames > 0) {
-        const invFrames = 1 / this.activeFrames;
-        for (let i = 0; i < this.avgSpec.length; i++) {
-          this.avgSpec[i] = this.avgAccum[i] * invFrames;
+    if (this.fftAnalyserL && this.fftAnalyserR && this.maxHoldByMode) {
+      const prevMaxByMode = { ...this.maxHoldByMode };
+      const prevAvgByMode = {};
+      for (const m of ["lr", "mid", "side"]) {
+        if (this.avgSpecByMode[m] && this.avgAccumByMode[m] && this.activeFrames > 0) {
+          const invFrames = 1 / this.activeFrames;
+          for (let i = 0; i < this.avgSpecByMode[m].length; i++) {
+            this.avgSpecByMode[m][i] = this.avgAccumByMode[m][i] * invFrames;
+          }
+          prevAvgByMode[m] = this.avgSpecByMode[m];
         }
-        prevAvgSpec = this.avgSpec;
       }
+
       this.fftAnalyserL.fftSize = valid;
       this.fftAnalyserR.fftSize = valid;
+      if (this.fftAnalyserM) this.fftAnalyserM.fftSize = valid;
+      if (this.fftAnalyserS) this.fftAnalyserS.fftSize = valid;
       const bins = this.fftAnalyserL.frequencyBinCount;
-      this.freqData = new Float32Array(bins);
-      this.freqDataL = new Float32Array(bins);
-      this.freqDataR = new Float32Array(bins);
-      this.maxHold = resampleMaxHold(prevMaxHold, prevFftSize, bins, valid);
-      this.avgSpec = prevAvgSpec
-        ? resampleMaxHold(prevAvgSpec, prevFftSize, bins, valid)
-        : new Float32Array(bins).fill(-140);
-      this.avgAccum = new Float64Array(bins);
-      if (this.activeFrames > 0 && prevAvgSpec) {
-        for (let i = 0; i < bins; i++) this.avgAccum[i] = this.avgSpec[i] * this.activeFrames;
+
+      this._initLocalModeBuffers(bins);
+      for (const m of ["lr", "mid", "side"]) {
+        this.maxHoldByMode[m] = resampleMaxHold(prevMaxByMode[m], prevFftSize, bins, valid);
+        if (prevAvgByMode[m] && this.activeFrames > 0) {
+          this.avgSpecByMode[m] = resampleMaxHold(prevAvgByMode[m], prevFftSize, bins, valid);
+          for (let i = 0; i < bins; i++) {
+            this.avgAccumByMode[m][i] = this.avgSpecByMode[m][i] * this.activeFrames;
+          }
+        }
       }
       this.wfPendingBins = null;
+      this.wfPendingByMode = { lr: null, mid: null, side: null };
+
       const res = detectCutoffHz(
         this.maxHold,
         this.sampleRate,
@@ -721,9 +873,10 @@ class SpectralProbe {
     this.fftSize = sanitizeFftSize(resp.fftSize || this.fftSize);
     if (this.wfFftSelect) this.wfFftSelect.value = String(this.fftSize);
     this.sampleRate = resp.sampleRate || 48000;
-    this.cutoffHz = resp.cutoffHz ?? null;
-    this.smoothCutoffHz = resp.cutoffHz ?? null;
-    this.isBrickwall = Boolean(resp.isBrickwall);
+    const mData = resp.modes?.[this.channelMode] || resp;
+    this.cutoffHz = mData.cutoffHz ?? null;
+    this.smoothCutoffHz = mData.cutoffHz ?? null;
+    this.isBrickwall = Boolean(mData.isBrickwall);
     this.activeSeconds = resp.duration || resp.activeSeconds || 0;
 
     this.smoothPeakL = resp.peakLDbfs ?? -100;
@@ -747,9 +900,10 @@ class SpectralProbe {
 
     this.wfTitleEl.textContent = `Full-Track Spectrogram (0:00 → ${formatDuration(resp.duration)})`;
     this.updateHeaderTitle();
-    this.loadFullScanWaterfall(resp.wfCols);
+    this.loadFullScanWaterfall(mData.wfCols || resp.wfCols);
     this.updateTextUi();
     this.renderFullScanStatic();
+    if (isProbeInCompare(this.id)) renderComparePanel(true);
   }
 
   async copySpecToClipboard(btnEl) {
@@ -835,13 +989,13 @@ class SpectralProbe {
 
   renderFullScanStatic() {
     if (!this.fullScanData) return;
-    const r = this.fullScanData;
+    const m = this.getFullScanModeData();
     const nyquist = this.sampleRate / 2;
     this.smoothLive = Float32Array.from(
-      this.spectrumScale === "log" ? r.logLiveBins : r.liveBins
+      this.spectrumScale === "log" ? m.logLiveBins : m.liveBins
     );
     this.smoothMax = Float32Array.from(
-      this.spectrumScale === "log" ? r.logMaxBins : r.maxBins
+      this.spectrumScale === "log" ? m.logMaxBins : m.maxBins
     );
     this.peakCaps = null;
 
@@ -950,6 +1104,10 @@ class SpectralProbe {
   }
 
   clearWaterfall() {
+    for (const m of ["lr", "mid", "side"]) {
+      if (this.wfDbBufferByMode?.[m]) this.wfDbBufferByMode[m].fill(-140);
+      if (this.wfPendingByMode) this.wfPendingByMode[m] = null;
+    }
     this.wfDbBuffer.fill(-140);
     this.wfWriteCol = 0;
     this.wfPendingBins = null;
@@ -1007,6 +1165,20 @@ class SpectralProbe {
         }
       }
     }
+    if (this.freqDataByMode && !this.isRemote) {
+      for (const m of ["lr", "mid", "side"]) {
+        const src = this.freqDataByMode[m];
+        const pend = this.wfPendingByMode[m];
+        if (!src) continue;
+        if (!pend || pend.length !== src.length) {
+          this.wfPendingByMode[m] = Float32Array.from(src);
+        } else {
+          for (let i = 0; i < src.length; i++) {
+            if (src[i] > pend[i]) pend[i] = src[i];
+          }
+        }
+      }
+    }
   }
 
   hydrateWaterfall(historyCols) {
@@ -1018,13 +1190,9 @@ class SpectralProbe {
     }
   }
 
-  pushWaterfallColumn(freqArr, isQuantizedByte = false) {
-    if (!freqArr || !freqArr.length) return;
+  _writeModeWaterfallCol(freqArr, targetBuf, writeCol, isQuantizedByte = false) {
     const srcLen = freqArr.length;
-    const data = this.wfColImg.data;
-    const lut = (WF_PALETTES[this.wfPaletteName] || WF_PALETTES.inferno).lut;
     const histSpan = MAX_DB - MIN_DB;
-
     for (let y = 0; y < WF_HEIGHT; y++) {
       const freqTop = 1 - y / WF_HEIGHT;
       const freqBot = 1 - (y + 1) / WF_HEIGHT;
@@ -1045,17 +1213,33 @@ class SpectralProbe {
       }
       this.wfColRaw[y] = maxDb;
     }
-
-    const writeCol = this.wfWriteCol;
-    const newestColOffset = writeCol * WF_HEIGHT;
-
+    const colOffset = writeCol * WF_HEIGHT;
     for (let y = 0; y < WF_HEIGHT; y++) {
       let db = this.wfColRaw[y];
       if (y > 0 && this.wfColRaw[y - 1] - 3.5 > db) db = this.wfColRaw[y - 1] - 3.5;
       if (y < WF_HEIGHT - 1 && this.wfColRaw[y + 1] - 3.5 > db) db = this.wfColRaw[y + 1] - 3.5;
+      targetBuf[colOffset + y] = db;
+    }
+  }
 
-      this.wfDbBuffer[newestColOffset + y] = db;
+  pushWaterfallColumn(freqArr, isQuantizedByte = false) {
+    if (!freqArr || !freqArr.length) return;
+    const data = this.wfColImg.data;
+    const lut = (WF_PALETTES[this.wfPaletteName] || WF_PALETTES.inferno).lut;
+    const writeCol = this.wfWriteCol;
 
+    if (!this.isRemote && !isQuantizedByte && this.freqDataByMode) {
+      for (const m of ["lr", "mid", "side"]) {
+        const src = this.wfPendingByMode[m] || this.freqDataByMode[m];
+        if (src) this._writeModeWaterfallCol(src, this.wfDbBufferByMode[m], writeCol, false);
+      }
+    } else {
+      this._writeModeWaterfallCol(freqArr, this.wfDbBuffer, writeCol, isQuantizedByte);
+    }
+
+    const activeOffset = writeCol * WF_HEIGHT;
+    for (let y = 0; y < WF_HEIGHT; y++) {
+      const db = this.wfDbBuffer[activeOffset + y];
       const idx = mapDbToLutIndex(db, this.wfMinDb) * 3;
       const p = y * 4;
       data[p] = lut[idx];
@@ -1086,10 +1270,7 @@ class SpectralProbe {
 
   resetMaxHoldOnly() {
     if (this.fftAnalyserL) {
-      const bins = this.fftAnalyserL.frequencyBinCount;
-      this.maxHold = new Float32Array(bins).fill(-140);
-      this.avgAccum = new Float64Array(bins);
-      this.avgSpec = new Float32Array(bins).fill(-140);
+      this._initLocalModeBuffers(this.fftAnalyserL.frequencyBinCount);
     }
     this.totalFrames = 0;
     this.activeFrames = 0;
@@ -1242,10 +1423,15 @@ class SpectralProbe {
   _readStereoFftMax() {
     this.fftAnalyserL.getFloatFrequencyData(this.freqDataL);
     this.fftAnalyserR.getFloatFrequencyData(this.freqDataR);
-    for (let i = 0; i < this.freqData.length; i++) {
+    const lr = this.freqDataByMode ? this.freqDataByMode.lr : this.freqData;
+    for (let i = 0; i < lr.length; i++) {
       const l = this.freqDataL[i];
       const r = this.freqDataR[i];
-      this.freqData[i] = l > r ? l : r;
+      lr[i] = l > r ? l : r;
+    }
+    if (this.freqDataByMode) {
+      if (this.fftAnalyserM) this.fftAnalyserM.getFloatFrequencyData(this.freqDataByMode.mid);
+      if (this.fftAnalyserS) this.fftAnalyserS.getFloatFrequencyData(this.freqDataByMode.side);
     }
   }
 
@@ -1270,26 +1456,28 @@ class SpectralProbe {
       this._accumulateWaterfallBins(this.freqData);
     }
 
+    const lrFreq = this.freqDataByMode ? this.freqDataByMode.lr : this.freqData;
     const binHz = this.sampleRate / this.fftSize;
-    const midStart = Math.min(this.freqData.length - 1, Math.floor(300 / binHz));
-    const midEnd = Math.min(this.freqData.length - 1, Math.max(midStart, Math.floor(5000 / binHz)));
+    const midStart = Math.min(lrFreq.length - 1, Math.floor(300 / binHz));
+    const midEnd = Math.min(lrFreq.length - 1, Math.max(midStart, Math.floor(5000 / binHz)));
 
     let frameMidPeak = -160;
     for (let i = midStart; i <= midEnd; i++) {
-      if (this.freqData[i] > frameMidPeak) frameMidPeak = this.freqData[i];
+      if (lrFreq[i] > frameMidPeak) frameMidPeak = lrFreq[i];
     }
     if (frameMidPeak > this.overallMaxDb) this.overallMaxDb = frameMidPeak;
 
     if (frameMidPeak > -64) {
       this.activeFrames += 1;
-      for (let i = 0; i < this.freqData.length; i++) {
-        const raw = this.freqData[i];
-        const val = raw > -140 ? raw : -140;
-        if (val > this.maxHold[i]) {
-          this.maxHold[i] = val;
-        }
-        if (this.avgAccum) {
-          this.avgAccum[i] += val;
+      for (const m of ["lr", "mid", "side"]) {
+        const fArr = this.freqDataByMode[m];
+        const maxH = this.maxHoldByMode[m];
+        const avgA = this.avgAccumByMode[m];
+        for (let i = 0; i < fArr.length; i++) {
+          const raw = fArr[i];
+          const val = raw > -140 ? raw : -140;
+          if (val > maxH[i]) maxH[i] = val;
+          avgA[i] += val;
         }
       }
     }
@@ -1377,6 +1565,7 @@ class SpectralProbe {
       }
       if (steps > 0) {
         this.wfPendingBins = null;
+        this.wfPendingByMode = { lr: null, mid: null, side: null };
         if (steps === 3) this.wfAccumSec = 0;
       }
 
@@ -1976,6 +2165,8 @@ class SpectralProbe {
   updateTextUi() {
     this.cutoffEl.textContent = this.cutoffHz
       ? `~${(this.cutoffHz / 1000).toFixed(1)} kHz`
+      : this.channelMode === "side" && (this.isFullScan || this.activeSeconds >= 4.5)
+      ? "No Side"
       : "Measuring...";
     this.sampleTimeEl.textContent =
       this.isFullScan && this.fullScanData
@@ -2047,6 +2238,7 @@ class SpectralProbe {
     }
 
     const khz = this.cutoffHz ? (this.cutoffHz / 1000).toFixed(1) : "—";
+    const modeTag = this.channelMode !== "lr" ? `[${this.channelMode.toUpperCase()}] ` : "";
     const drPart = this.crestDb != null ? `DR ${this.crestDb.toFixed(1)} dB` : "DR —";
     const lufsVal = this.integratedLufs ?? this.momentaryLufs;
     const lufsPart = lufsVal != null ? ` | ${lufsVal.toFixed(1)} LUFS` : "";
@@ -2065,6 +2257,12 @@ class SpectralProbe {
       (reportedKbps > 0 && reportedKbps < 500 && !isKnownLosslessCodec(layer1Codec));
     const layer1Lossless =
       isKnownLosslessCodec(layer1Codec) || reportedKbps >= 500;
+    if (this.channelMode === "side" && !this.cutoffHz) {
+      box.className = "verdict";
+      box.textContent = `[SIDE] Mono / No stereo difference signal | ${drPart}${lufsPart}${lraPart}${plrPart}${tpPart}${bitPart}`;
+      return;
+    }
+
     const spectralLossless =
       this.cutoffHz >= 21300 || (this.cutoffHz >= 20800 && !this.isBrickwall);
 
@@ -2083,7 +2281,7 @@ class SpectralProbe {
     } else {
       box.className = "verdict fake";
     }
-    box.textContent = `~${khz} kHz | ${drPart}${lufsPart}${lraPart}${plrPart}${tpPart}${bitPart}`;
+    box.textContent = `${modeTag}~${khz} kHz | ${drPart}${lufsPart}${lraPart}${plrPart}${tpPart}${bitPart}`;
   }
 
   destroy() {
@@ -2130,6 +2328,804 @@ class SpectralProbe {
   }
 }
 
+
+// ---------- Compare A/B Overlay Studio ----------
+
+const compareState = {
+  active: false,
+  idA: null,
+  idB: null,
+  scale: "lin",
+  channelMode: "lr",
+  hover: { active: false, normX: 0, normY: 0 },
+};
+
+let abPanelEl = null;
+let abCanvas = null;
+let abCtx = null;
+let abSelectA = null;
+let abSelectB = null;
+let abTableBody = null;
+let abSubTitleEl = null;
+let abLastTableSync = 0;
+
+function injectV12Styles() {
+  if (document.getElementById("abp-v12-styles")) return;
+  const style = document.createElement("style");
+  style.id = "abp-v12-styles";
+  style.textContent = `
+    .js-probe-cmp.is-slot-a {
+      background: rgba(51, 153, 255, 0.2) !important;
+      border-color: #3399ff !important;
+      color: #8cc6ff !important;
+      font-weight: 700;
+    }
+    .js-probe-cmp.is-slot-b {
+      background: rgba(245, 158, 11, 0.2) !important;
+      border-color: #f59e0b !important;
+      color: #fcd34d !important;
+      font-weight: 700;
+    }
+    .ab-panel {
+      background: #1d1d1d;
+      border: 1px solid #383838;
+      border-radius: 6px;
+      margin-bottom: 12px;
+      overflow: hidden;
+      box-shadow: 0 4px 16px rgba(0, 0, 0, 0.35);
+    }
+    .ab-head {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 8px 12px;
+      background: #242424;
+      border-bottom: 1px solid #333333;
+    }
+    .ab-head-left {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+    }
+    .ab-badge {
+      background: linear-gradient(90deg, rgba(51,153,255,0.25), rgba(245,158,11,0.25));
+      border: 1px solid #4c4c4c;
+      color: #f0f4f8;
+      font-size: 10.5px;
+      font-weight: 700;
+      padding: 2px 7px;
+      border-radius: 4px;
+      letter-spacing: 0.4px;
+    }
+    .ab-slot-box {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      font-size: 11px;
+      color: #cfcfcf;
+    }
+    .ab-dot-a {
+      width: 9px;
+      height: 9px;
+      border-radius: 50%;
+      background: #3399ff;
+      display: inline-block;
+    }
+    .ab-dot-b {
+      width: 9px;
+      height: 9px;
+      border-radius: 50%;
+      background: #f59e0b;
+      display: inline-block;
+    }
+    .ab-select {
+      background: #161616;
+      color: #e4e4e4;
+      border: 1px solid #3c3c3c;
+      border-radius: 4px;
+      padding: 3px 7px;
+      font-size: 11px;
+      max-width: 230px;
+    }
+    .ab-body {
+      display: grid;
+      grid-template-columns: minmax(0, 1.35fr) minmax(320px, 1fr);
+      gap: 10px;
+      padding: 10px 12px;
+    }
+    @media (max-width: 960px) {
+      .ab-body { grid-template-columns: 1fr; }
+    }
+    .ab-chart-pane {
+      background: #161616;
+      border: 1px solid #2d2d2d;
+      border-radius: 5px;
+      padding: 7px 8px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .ab-canvas {
+      width: 100%;
+      height: 224px;
+      display: block;
+      border-radius: 3px;
+      cursor: crosshair;
+    }
+    .ab-table-pane {
+      background: #161616;
+      border: 1px solid #2d2d2d;
+      border-radius: 5px;
+      padding: 7px 9px;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+    }
+    .ab-table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 11px;
+    }
+    .ab-table th {
+      text-align: left;
+      color: #888888;
+      font-weight: 600;
+      padding: 4px 6px;
+      border-bottom: 1px solid #2c2c2c;
+    }
+    .ab-table td {
+      padding: 5px 6px;
+      border-bottom: 1px solid #222222;
+      color: #dcdcdc;
+      font-variant-numeric: tabular-nums;
+    }
+    .ab-table tr:last-child td { border-bottom: none; }
+    .ab-val-a { color: #7cc0ff; font-weight: 600; }
+    .ab-val-b { color: #fcd34d; font-weight: 600; }
+    .ab-delta-pos { color: #4ade80; font-weight: 600; }
+    .ab-delta-neg { color: #fb923c; font-weight: 600; }
+    .ab-delta-neu { color: #9ca3af; }
+  `;
+  document.head.appendChild(style);
+}
+
+function isProbeInCompare(probeId) {
+  return compareState.active && (compareState.idA === probeId || compareState.idB === probeId);
+}
+
+function syncProbeCompareButtons() {
+  for (const probe of probes.values()) {
+    if (!probe.cmpBtn) continue;
+    const isA = compareState.active && compareState.idA === probe.id;
+    const isB = compareState.active && compareState.idB === probe.id;
+    probe.cmpBtn.classList.toggle("is-slot-a", isA);
+    probe.cmpBtn.classList.toggle("is-slot-b", isB);
+    probe.cmpBtn.textContent = isA ? "A (Compare)" : isB ? "B (Compare)" : "Compare A/B";
+  }
+}
+
+function ensureComparePanelDom() {
+  if (abPanelEl) return;
+  injectV12Styles();
+  const stack = document.getElementById("probesStack");
+  if (!stack || !stack.parentNode) return;
+
+  const panel = document.createElement("div");
+  panel.id = "abComparePanel";
+  panel.className = "ab-panel hidden";
+  panel.innerHTML = `
+    <div class="ab-head">
+      <div class="ab-head-left">
+        <span class="ab-badge">COMPARE A / B</span>
+        <label class="ab-slot-box"><span class="ab-dot-a"></span><strong>A:</strong>
+          <select class="ab-select" id="abSelectA"></select>
+        </label>
+        <button class="btn-ghost btn-sm" id="abSwapBtn" title="Swap Track A and Track B">Swap A ↔ B</button>
+        <label class="ab-slot-box"><span class="ab-dot-b"></span><strong>B:</strong>
+          <select class="ab-select" id="abSelectB"></select>
+        </label>
+      </div>
+      <div class="probe-controls">
+        <div class="seg-group" title="Compare Channel Matrix">
+          <button class="seg-btn active" data-ab-ch="lr">L/R</button>
+          <button class="seg-btn" data-ab-ch="mid">MID</button>
+          <button class="seg-btn" data-ab-ch="side">SIDE</button>
+        </div>
+        <div class="seg-group" title="Compare Frequency Scale">
+          <button class="seg-btn active" data-ab-scale="lin">LIN</button>
+          <button class="seg-btn" data-ab-scale="log">LOG</button>
+        </div>
+        <button class="btn-ghost btn-sm" id="abCopyBtn" title="Copy A/B comparison report">Copy A/B</button>
+        <button class="btn-danger btn-sm" id="abCloseBtn">Close</button>
+      </div>
+    </div>
+    <div class="ab-body">
+      <div class="ab-chart-pane">
+        <div class="chart-pane-head">
+          <span id="abChartTitle">A/B Overlaid Max-Hold Spectrum (Hz-Aligned)</span>
+          <span style="font-size:10.5px;color:#9a9a9a;">
+            <span style="color:#4da6ff;">■ Track A</span> &nbsp; <span style="color:#fbbf24;">■ Track B</span>
+          </span>
+        </div>
+        <canvas class="ab-canvas" id="abCanvas" width="680" height="224"></canvas>
+      </div>
+      <div class="ab-table-pane">
+        <table class="ab-table">
+          <thead>
+            <tr>
+              <th>Metric</th>
+              <th style="color:#7cc0ff;">Track A</th>
+              <th style="color:#fcd34d;">Track B</th>
+              <th>Δ (B − A)</th>
+            </tr>
+          </thead>
+          <tbody id="abTableBody"></tbody>
+        </table>
+      </div>
+    </div>
+  `;
+
+  stack.parentNode.insertBefore(panel, stack);
+  abPanelEl = panel;
+  abCanvas = panel.querySelector("#abCanvas");
+  abCtx = abCanvas.getContext("2d", { alpha: false });
+  abSelectA = panel.querySelector("#abSelectA");
+  abSelectB = panel.querySelector("#abSelectB");
+  abTableBody = panel.querySelector("#abTableBody");
+  abSubTitleEl = panel.querySelector("#abChartTitle");
+
+  if (canvasResizeObserver) {
+    canvasResizeObserver.observe(abCanvas);
+  }
+
+  abSelectA.addEventListener("change", () => {
+    compareState.idA = abSelectA.value || null;
+    syncProbeCompareButtons();
+    renderComparePanel(true);
+  });
+  abSelectB.addEventListener("change", () => {
+    compareState.idB = abSelectB.value || null;
+    syncProbeCompareButtons();
+    renderComparePanel(true);
+  });
+
+  panel.querySelector("#abSwapBtn").addEventListener("click", () => {
+    const tmp = compareState.idA;
+    compareState.idA = compareState.idB;
+    compareState.idB = tmp;
+    syncCompareSelectors();
+    syncProbeCompareButtons();
+    renderComparePanel(true);
+  });
+
+  panel.querySelector("#abCloseBtn").addEventListener("click", () => {
+    compareState.active = false;
+    panel.classList.add("hidden");
+    syncProbeCompareButtons();
+  });
+
+  panel.querySelector("#abCopyBtn").addEventListener("click", async (e) => {
+    const snapA = getProbeCompareSnapshot(compareState.idA);
+    const snapB = getProbeCompareSnapshot(compareState.idB);
+    if (!snapA && !snapB) return;
+    const fmt = (s) =>
+      s
+        ? `${s.title} [${s.formatStr} | Cutoff ${s.cutoffHz ? `~${(s.cutoffHz / 1000).toFixed(1)}kHz` : "—"} | DR ${s.drDb != null ? `${s.drDb.toFixed(1)}dB` : "—"} | I ${s.lufs != null ? `${s.lufs.toFixed(1)}LUFS` : "—"} | LRA ${s.lra != null ? `${s.lra.toFixed(1)}LU` : "—"} | TP ${s.tp > -90 ? `${s.tp.toFixed(1)}dBTP` : "—"}]`
+        : "None";
+    const report = `A/B Comparison (${compareState.channelMode.toUpperCase()}):
+A: ${fmt(snapA)}
+B: ${fmt(snapB)}`;
+    try {
+      await navigator.clipboard.writeText(report);
+      const btn = e.currentTarget;
+      const prev = btn.textContent;
+      btn.textContent = "Copied!";
+      setTimeout(() => {
+        btn.textContent = prev;
+      }, 1400);
+    } catch {
+      // Ignore clipboard denial
+    }
+  });
+
+  panel.addEventListener("click", (e) => {
+    const scBtn = e.target.closest("button[data-ab-scale]");
+    if (scBtn) {
+      compareState.scale = scBtn.dataset.abScale === "log" ? "log" : "lin";
+      for (const b of panel.querySelectorAll("button[data-ab-scale]")) {
+        b.classList.toggle("active", b.dataset.abScale === compareState.scale);
+      }
+      renderComparePanel(true);
+      return;
+    }
+    const chBtn = e.target.closest("button[data-ab-ch]");
+    if (chBtn) {
+      compareState.channelMode = AA.sanitizeChannelMode(chBtn.dataset.abCh);
+      for (const b of panel.querySelectorAll("button[data-ab-ch]")) {
+        b.classList.toggle("active", b.dataset.abCh === compareState.channelMode);
+      }
+      for (const id of [compareState.idA, compareState.idB]) {
+        const p = id ? probes.get(id) : null;
+        if (p && p.channelMode !== compareState.channelMode) {
+          p.setChannelMode(compareState.channelMode, false);
+        }
+      }
+      renderComparePanel(true);
+    }
+  });
+
+  abCanvas.addEventListener("mousemove", (e) => {
+    const rect = abCanvas.getBoundingClientRect();
+    const padRight = 36;
+    const padBottom = 18;
+    const plotW = Math.max(10, rect.width - padRight);
+    const plotH = Math.max(10, rect.height - padBottom);
+    const mx = e.clientX - rect.left;
+    const my = e.clientY - rect.top;
+    if (mx >= 0 && mx <= plotW && my >= 0 && my <= plotH) {
+      compareState.hover.active = true;
+      compareState.hover.normX = Math.max(0, Math.min(1, mx / plotW));
+      compareState.hover.normY = Math.max(0, Math.min(1, my / plotH));
+    } else {
+      compareState.hover.active = false;
+    }
+    renderComparePanel(false);
+  });
+
+  abCanvas.addEventListener("mouseleave", () => {
+    compareState.hover.active = false;
+    renderComparePanel(false);
+  });
+}
+
+function syncCompareSelectors() {
+  if (!abSelectA || !abSelectB) return;
+  const ids = Array.from(probes.keys());
+  if (compareState.idA && !probes.has(compareState.idA)) compareState.idA = null;
+  if (compareState.idB && !probes.has(compareState.idB)) compareState.idB = null;
+
+  if (compareState.active && ids.length >= 1) {
+    if (!compareState.idA) {
+      compareState.idA = ids.find((id) => id !== compareState.idB) || ids[0];
+    }
+    if (!compareState.idB && ids.length >= 2) {
+      compareState.idB = ids.find((id) => id !== compareState.idA) || null;
+    }
+  }
+
+  const buildOpts = (selectedId) => {
+    const opts = [`<option value="">-- Select track --</option>`];
+    for (const [id, p] of probes.entries()) {
+      const tag = p.isFullScan ? "[FULL]" : p.isRemote ? "[POPUP]" : `[#${p.seq}]`;
+      const lbl = `${tag} ${p.nameEl?.textContent || p.rawLabel}`;
+      const shortLbl = lbl.length > 42 ? `${lbl.slice(0, 42)}…` : lbl;
+      opts.push(`<option value="${esc(id)}" ${id === selectedId ? "selected" : ""}>${esc(shortLbl)}</option>`);
+    }
+    return opts.join("");
+  };
+
+  abSelectA.innerHTML = buildOpts(compareState.idA);
+  abSelectB.innerHTML = buildOpts(compareState.idB);
+}
+
+function openCompareStudio(preferredId = null) {
+  ensureComparePanelDom();
+  if (!abPanelEl) return;
+  const ids = Array.from(probes.keys());
+  compareState.active = true;
+
+  if (preferredId && probes.has(preferredId)) {
+    compareState.idA = preferredId;
+    compareState.idB = ids.find((id) => id !== preferredId) || null;
+  } else {
+    if (!compareState.idA || !probes.has(compareState.idA)) compareState.idA = ids[0] || null;
+    if (!compareState.idB || !probes.has(compareState.idB) || compareState.idB === compareState.idA) {
+      compareState.idB = ids.find((id) => id !== compareState.idA) || null;
+    }
+  }
+
+  const firstProbe = compareState.idA ? probes.get(compareState.idA) : null;
+  if (firstProbe) {
+    compareState.channelMode = firstProbe.channelMode || "lr";
+    compareState.scale = firstProbe.spectrumScale || "lin";
+    for (const b of abPanelEl.querySelectorAll("button[data-ab-ch]")) {
+      b.classList.toggle("active", b.dataset.abCh === compareState.channelMode);
+    }
+    for (const b of abPanelEl.querySelectorAll("button[data-ab-scale]")) {
+      b.classList.toggle("active", b.dataset.abScale === compareState.scale);
+    }
+  }
+
+  abPanelEl.classList.remove("hidden");
+  syncCompareSelectors();
+  syncProbeCompareButtons();
+  renderComparePanel(true);
+}
+
+function toggleProbeInCompare(probeId) {
+  if (!compareState.active) {
+    openCompareStudio(probeId);
+    return;
+  }
+  if (compareState.idA === probeId) {
+    compareState.idA = compareState.idB;
+    compareState.idB = null;
+  } else if (compareState.idB === probeId) {
+    compareState.idB = null;
+  } else if (!compareState.idA) {
+    compareState.idA = probeId;
+  } else {
+    compareState.idB = probeId;
+  }
+
+  if (!compareState.idA && !compareState.idB) {
+    compareState.active = false;
+    if (abPanelEl) abPanelEl.classList.add("hidden");
+    syncProbeCompareButtons();
+    return;
+  }
+
+  syncCompareSelectors();
+  syncProbeCompareButtons();
+  renderComparePanel(true);
+}
+
+function getProbeCompareSnapshot(probeId) {
+  if (!probeId) return null;
+  const p = probes.get(probeId);
+  if (!p) return null;
+
+  const isLog = compareState.scale === "log";
+  const mode = compareState.channelMode;
+  const nyquist = (p.sampleRate || 48000) / 2;
+  let liveBins = null;
+  let maxBins = null;
+  let cutoffHz = p.cutoffHz;
+
+  if (p.isFullScan && p.fullScanData) {
+    const mData = p.fullScanData.modes?.[mode] || p.fullScanData;
+    liveBins = isLog ? mData.logLiveBins : mData.liveBins;
+    maxBins = isLog ? mData.logMaxBins : mData.maxBins;
+    cutoffHz = mData.cutoffHz ?? null;
+  } else {
+    liveBins = p.smoothLive;
+    maxBins = p.smoothMax;
+  }
+
+  const linkedTab = p.getLinkedTab();
+  const fs = p.fullScanData;
+  const codec = (fs?.codecVerified && fs.codec) || (p.isDroppedFile ? fs?.codec : linkedTab?.telemetry?.codec || fs?.codec) || "AUDIO";
+  const kbps = (p.isDroppedFile ? fs?.avgKbps : linkedTab?.telemetry?.avgKbps || fs?.avgKbps) || 0;
+  const declBits = fs?.nativeBitDepth || linkedTab?.telemetry?.nativeBitDepth || 0;
+  const effBits = fs?.effectiveBitDepth || linkedTab?.telemetry?.effectiveBitDepth || 0;
+  const isPad = Boolean(fs?.isZeroPadded || linkedTab?.telemetry?.isZeroPadded);
+  const bitLbl = formatBitDepthLabel(declBits, effBits, isPad);
+  const srLbl = `${(p.sampleRate / 1000).toFixed(1)}k`;
+  const formatStr = [codec.toUpperCase(), bitLbl, srLbl, kbps > 0 ? `${kbps}k` : ""].filter(Boolean).join(" ");
+
+  return {
+    id: p.id,
+    title: p.nameEl?.textContent || p.rawLabel,
+    nyquist,
+    liveBins,
+    maxBins,
+    cutoffHz,
+    drDb: p.crestDb,
+    lufs: p.integratedLufs ?? p.momentaryLufs,
+    lra: p.lraLu,
+    plr: p.plrDb,
+    tp: p.maxTruePeakDbtp > -90 ? p.maxTruePeakDbtp : p.truePeakDbtp,
+    phase: p.phaseCorr,
+    formatStr,
+  };
+}
+
+function sampleSpectrumAtFreq(bins, nyquist, freqHz, isLog) {
+  if (!bins || !bins.length) return -140;
+  if (isLog) {
+    if (freqHz < 18 || freqHz > 22500) return -140;
+    let bestIdx = 0;
+    let bestDist = Infinity;
+    for (let i = 0; i < ISO_31_BANDS.length; i++) {
+      const d = Math.abs(Math.log2(freqHz / ISO_31_BANDS[i]));
+      if (d < bestDist) {
+        bestDist = d;
+        bestIdx = i;
+      }
+    }
+    return bins[bestIdx] ?? -140;
+  }
+  if (freqHz < 0 || freqHz > nyquist) return -140;
+  const pos = (freqHz / nyquist) * (bins.length - 1);
+  const i0 = Math.max(0, Math.min(bins.length - 1, Math.floor(pos)));
+  const i1 = Math.max(0, Math.min(bins.length - 1, i0 + 1));
+  const frac = pos - i0;
+  return bins[i0] * (1 - frac) + bins[i1] * frac;
+}
+
+function renderComparePanel(forceTable = false) {
+  if (!compareState.active || !abPanelEl || !abCtx) return;
+
+  const snapA = getProbeCompareSnapshot(compareState.idA);
+  const snapB = getProbeCompareSnapshot(compareState.idB);
+  const isLog = compareState.scale === "log";
+
+  const { w, h } = syncCanvasDpr(abCanvas, abCtx, 680, 224);
+  const padRight = 36;
+  const padBottom = 18;
+  const plotW = Math.max(10, w - padRight);
+  const plotH = Math.max(10, h - padBottom);
+
+  abCtx.clearRect(0, 0, w, h);
+  abCtx.fillStyle = "#141414";
+  abCtx.fillRect(0, 0, w, h);
+
+  const dbToY = (db) => {
+    const clamped = Math.max(MIN_DB, Math.min(MAX_DB, db));
+    return plotH - ((clamped - MIN_DB) / (MAX_DB - MIN_DB)) * plotH;
+  };
+
+  // Horizontal dB grid
+  abCtx.save();
+  abCtx.strokeStyle = "#262626";
+  abCtx.fillStyle = "#7a7a7a";
+  abCtx.lineWidth = 1;
+  abCtx.font = "10px Segoe UI, Tahoma, sans-serif";
+  abCtx.textAlign = "right";
+  abCtx.textBaseline = "middle";
+  for (const db of [-20, -40, -60, -80, -100]) {
+    const y = Math.round(dbToY(db)) + 0.5;
+    abCtx.beginPath();
+    abCtx.moveTo(0, y);
+    abCtx.lineTo(plotW, y);
+    abCtx.stroke();
+    abCtx.fillText(`${db}dB`, w - 3, y);
+  }
+  abCtx.restore();
+
+  const maxNyquist = Math.max(snapA?.nyquist || 24000, snapB?.nyquist || 24000);
+
+  if (isLog) {
+    const n = LOG_31_LABELS.length;
+    const slotW = plotW / n;
+    abCtx.fillStyle = "#7a7a7a";
+    abCtx.font = "9.5px Segoe UI, Tahoma, sans-serif";
+    abCtx.textAlign = "center";
+    abCtx.textBaseline = "alphabetic";
+    for (let i = 0; i < n; i++) {
+      const lbl = LOG_31_LABELS[i];
+      if (lbl) abCtx.fillText(lbl, i * slotW + slotW / 2, h - 4);
+    }
+  } else {
+    const markers = [
+      { hz: 8000, label: "8k", color: "rgba(135,135,135,0.4)" },
+      { hz: 12000, label: "12k", color: "rgba(135,135,135,0.4)" },
+      { hz: 16000, label: "16k", color: "rgba(214,147,45,0.72)" },
+      { hz: 20000, label: "20k", color: "rgba(61,163,93,0.72)" },
+      { hz: 22050, label: "22k", color: "rgba(176,118,214,0.68)" },
+      { hz: 32000, label: "32k", color: "rgba(135,135,135,0.4)" },
+      { hz: 40000, label: "40k", color: "rgba(176,118,214,0.62)" },
+    ];
+    abCtx.save();
+    abCtx.setLineDash([3, 3]);
+    abCtx.font = "10px Segoe UI, Tahoma, sans-serif";
+    abCtx.textAlign = "left";
+    for (const m of markers) {
+      if (m.hz >= maxNyquist - 400) continue;
+      const x = Math.round((m.hz / maxNyquist) * plotW) + 0.5;
+      abCtx.strokeStyle = m.color;
+      abCtx.beginPath();
+      abCtx.moveTo(x, 0);
+      abCtx.lineTo(x, plotH);
+      abCtx.stroke();
+      abCtx.fillStyle = m.color;
+      abCtx.fillText(m.label, x - 9, h - 4);
+    }
+    abCtx.restore();
+    abCtx.fillStyle = "#7a7a7a";
+    abCtx.font = "10px Segoe UI, Tahoma, sans-serif";
+    abCtx.textAlign = "left";
+    abCtx.fillText("0k", 3, h - 4);
+    abCtx.fillText(`${(maxNyquist / 1000).toFixed(0)}k`, plotW - 22, h - 4);
+  }
+
+  const drawTrackTrace = (snap, strokeColor, fillColor, cutoffColor) => {
+    if (!snap || !snap.maxBins || !snap.maxBins.length) return;
+    const bins = snap.maxBins;
+    const n = bins.length;
+    const spanX = isLog ? plotW : (snap.nyquist / maxNyquist) * plotW;
+
+    abCtx.save();
+    abCtx.beginPath();
+    for (let i = 0; i < n; i++) {
+      const x = isLog ? ((i + 0.5) / n) * spanX : (i / Math.max(1, n - 1)) * spanX;
+      const y = dbToY(bins[i]);
+      if (i === 0) abCtx.moveTo(x, y);
+      else abCtx.lineTo(x, y);
+    }
+    abCtx.strokeStyle = strokeColor;
+    abCtx.lineWidth = 1.8;
+    abCtx.stroke();
+
+    abCtx.lineTo(spanX, plotH);
+    abCtx.lineTo(0, plotH);
+    abCtx.closePath();
+    abCtx.fillStyle = fillColor;
+    abCtx.fill();
+
+    if (!isLog && snap.cutoffHz) {
+      const cx = Math.round((Math.min(snap.cutoffHz, maxNyquist) / maxNyquist) * plotW) + 0.5;
+      abCtx.setLineDash([4, 3]);
+      abCtx.strokeStyle = cutoffColor;
+      abCtx.lineWidth = 1.4;
+      abCtx.beginPath();
+      abCtx.moveTo(cx, 0);
+      abCtx.lineTo(cx, plotH);
+      abCtx.stroke();
+    }
+    abCtx.restore();
+  };
+
+  drawTrackTrace(snapA, "#4da6ff", "rgba(51, 153, 255, 0.14)", "#3399ff");
+  drawTrackTrace(snapB, "#fbbf24", "rgba(245, 158, 11, 0.13)", "#f59e0b");
+
+  // Axis border
+  abCtx.strokeStyle = "#333333";
+  abCtx.lineWidth = 1;
+  abCtx.beginPath();
+  abCtx.moveTo(0, plotH + 0.5);
+  abCtx.lineTo(plotW, plotH + 0.5);
+  abCtx.moveTo(plotW + 0.5, 0);
+  abCtx.lineTo(plotW + 0.5, plotH);
+  abCtx.stroke();
+
+  // Interactive Crosshair HUD (Freq, Track A dB, Track B dB, Delta B-A)
+  if (compareState.hover.active) {
+    const hx = Math.round(compareState.hover.normX * plotW) + 0.5;
+    const hy = Math.round(compareState.hover.normY * plotH) + 0.5;
+
+    let freqHz = 0;
+    if (isLog) {
+      const idx = Math.min(
+        ISO_31_BANDS.length - 1,
+        Math.max(0, Math.floor(compareState.hover.normX * ISO_31_BANDS.length))
+      );
+      freqHz = ISO_31_BANDS[idx];
+    } else {
+      freqHz = compareState.hover.normX * maxNyquist;
+    }
+
+    const dbA = snapA ? sampleSpectrumAtFreq(snapA.maxBins, snapA.nyquist, freqHz, isLog) : -140;
+    const dbB = snapB ? sampleSpectrumAtFreq(snapB.maxBins, snapB.nyquist, freqHz, isLog) : -140;
+    const strF = freqHz >= 1000 ? `${(freqHz / 1000).toFixed(2)} kHz` : `${Math.round(freqHz)} Hz`;
+    const strA = dbA > -135 ? `${dbA.toFixed(1)} dB` : "-∞";
+    const strB = dbB > -135 ? `${dbB.toFixed(1)} dB` : "-∞";
+    const strD =
+      dbA > -135 && dbB > -135
+        ? `${dbB - dbA >= 0 ? "+" : ""}${(dbB - dbA).toFixed(1)} dB`
+        : "—";
+
+    abCtx.save();
+    abCtx.setLineDash([2, 2]);
+    abCtx.strokeStyle = "rgba(235, 245, 255, 0.65)";
+    abCtx.beginPath();
+    abCtx.moveTo(hx, 0);
+    abCtx.lineTo(hx, plotH);
+    abCtx.moveTo(0, hy);
+    abCtx.lineTo(plotW, hy);
+    abCtx.stroke();
+    abCtx.setLineDash([]);
+
+    const hud = `${strF} | A: ${strA} | B: ${strB} | Δ(B−A): ${strD}`;
+    abCtx.font = "bold 10px Segoe UI, Tahoma, sans-serif";
+    const boxW = abCtx.measureText(hud).width + 12;
+    const boxH = 18;
+    const bx = Math.max(4, Math.min(plotW - boxW - 4, hx + 8 > plotW - boxW ? hx - boxW - 8 : hx + 8));
+    const by = Math.max(4, Math.min(plotH - boxH - 4, hy - boxH - 6 < 4 ? hy + 8 : hy - boxH - 6));
+    abCtx.fillStyle = "rgba(16, 16, 16, 0.94)";
+    abCtx.fillRect(bx, by, boxW, boxH);
+    abCtx.strokeStyle = "#5294cf";
+    abCtx.strokeRect(bx + 0.5, by + 0.5, boxW - 1, boxH - 1);
+    abCtx.fillStyle = "#eef4fa";
+    abCtx.textAlign = "left";
+    abCtx.textBaseline = "middle";
+    abCtx.fillText(hud, bx + 6, by + boxH / 2 + 0.5);
+    abCtx.restore();
+  }
+
+  const now = performance.now();
+  if (forceTable || now - abLastTableSync >= 180) {
+    abLastTableSync = now;
+    if (abSubTitleEl) {
+      abSubTitleEl.textContent = `A/B Overlaid Max-Hold Spectrum (${compareState.channelMode.toUpperCase()} · ${compareState.scale.toUpperCase()})`;
+    }
+    const fmtDelta = (a, b, unit, digits = 1, higherIsBetter = null) => {
+      if (a == null || b == null || !Number.isFinite(a) || !Number.isFinite(b)) {
+        return `<span class="ab-delta-neu">—</span>`;
+      }
+      const d = b - a;
+      if (Math.abs(d) < Math.pow(10, -digits) * 0.5) {
+        return `<span class="ab-delta-neu">0.0${unit}</span>`;
+      }
+      const sign = d > 0 ? "+" : "";
+      const cls =
+        higherIsBetter === null
+          ? "ab-delta-neu"
+          : (d > 0) === higherIsBetter
+          ? "ab-delta-pos"
+          : "ab-delta-neg";
+      return `<span class="${cls}">${sign}${d.toFixed(digits)}${unit}</span>`;
+    };
+
+    const rows = [
+      [
+        "Format",
+        snapA?.formatStr || "—",
+        snapB?.formatStr || "—",
+        `<span class="ab-delta-neu">—</span>`,
+      ],
+      [
+        "Cutoff",
+        snapA?.cutoffHz ? `~${(snapA.cutoffHz / 1000).toFixed(1)} kHz` : "—",
+        snapB?.cutoffHz ? `~${(snapB.cutoffHz / 1000).toFixed(1)} kHz` : "—",
+        fmtDelta(
+          snapA?.cutoffHz ? snapA.cutoffHz / 1000 : null,
+          snapB?.cutoffHz ? snapB.cutoffHz / 1000 : null,
+          " kHz",
+          1,
+          true
+        ),
+      ],
+      [
+        "DR14",
+        snapA?.drDb != null ? `${snapA.drDb.toFixed(1)} dB` : "—",
+        snapB?.drDb != null ? `${snapB.drDb.toFixed(1)} dB` : "—",
+        fmtDelta(snapA?.drDb, snapB?.drDb, " dB", 1, true),
+      ],
+      [
+        "Integrated (I)",
+        snapA?.lufs != null ? `${snapA.lufs.toFixed(1)} LUFS` : "—",
+        snapB?.lufs != null ? `${snapB.lufs.toFixed(1)} LUFS` : "—",
+        fmtDelta(snapA?.lufs, snapB?.lufs, " LU", 1, null),
+      ],
+      [
+        "LRA / PLR",
+        snapA?.lra != null ? `${snapA.lra.toFixed(1)} LU / ${snapA.plr?.toFixed(1) ?? "—"} dB` : "—",
+        snapB?.lra != null ? `${snapB.lra.toFixed(1)} LU / ${snapB.plr?.toFixed(1) ?? "—"} dB` : "—",
+        fmtDelta(snapA?.plr, snapB?.plr, " dB", 1, true),
+      ],
+      [
+        "True Peak",
+        snapA && snapA.tp > -90 ? `${snapA.tp.toFixed(1)} dBTP` : "—",
+        snapB && snapB.tp > -90 ? `${snapB.tp.toFixed(1)} dBTP` : "—",
+        fmtDelta(
+          snapA && snapA.tp > -90 ? snapA.tp : null,
+          snapB && snapB.tp > -90 ? snapB.tp : null,
+          " dB",
+          1,
+          false
+        ),
+      ],
+      [
+        "Phase (Φ)",
+        snapA?.phase != null ? `${snapA.phase >= 0 ? "+" : ""}${snapA.phase.toFixed(2)}` : "—",
+        snapB?.phase != null ? `${snapB.phase >= 0 ? "+" : ""}${snapB.phase.toFixed(2)}` : "—",
+        fmtDelta(snapA?.phase, snapB?.phase, "", 2, null),
+      ],
+    ];
+
+    abTableBody.innerHTML = rows
+      .map(
+        ([label, va, vb, vd]) =>
+          `<tr><td>${label}</td><td class="ab-val-a">${esc(va)}</td><td class="ab-val-b">${esc(vb)}</td><td>${vd}</td></tr>`
+      )
+      .join("");
+  }
+}
+
 // ---------- Unified Loop Orchestration ----------
 
 function updateProbesLayoutState() {
@@ -2137,6 +3133,18 @@ function updateProbesLayoutState() {
   document.getElementById("statProbes").textContent = count;
   document.getElementById("probesEmpty").classList.toggle("hidden", count > 0);
   document.getElementById("btnStopAllFft").classList.toggle("hidden", count === 0);
+  const topCmpBtn = document.getElementById("btnCompareTop");
+  if (topCmpBtn) topCmpBtn.classList.toggle("hidden", count < 2);
+  if (compareState.active) {
+    if (count === 0) {
+      compareState.active = false;
+      if (abPanelEl) abPanelEl.classList.add("hidden");
+    } else {
+      syncCompareSelectors();
+      renderComparePanel(true);
+    }
+  }
+  syncProbeCompareButtons();
   updateBottomStatusBar();
 }
 
@@ -2201,6 +3209,10 @@ function unifiedRenderLoop(now) {
     if (!probe.isFullScan) {
       probe.renderFrame(dt);
     }
+  }
+
+  if (compareState.active) {
+    renderComparePanel(false);
   }
 
   rafId = requestAnimationFrame(unifiedRenderLoop);
@@ -2296,6 +3308,21 @@ async function addTabForFft(preLinkTabId = null) {
     fftAnalyserL.smoothingTimeConstant = 0.0;
     fftAnalyserR.smoothingTimeConstant = 0.0;
 
+    // Mid = 0.5*(L+R) & Side = 0.5*(L-R) real-time matrix buses
+    const midBus = sharedAudioCtx.createGain();
+    midBus.gain.value = 0.5;
+    const sideBus = sharedAudioCtx.createGain();
+    sideBus.gain.value = 0.5;
+    const sideInvertR = sharedAudioCtx.createGain();
+    sideInvertR.gain.value = -1.0;
+
+    const fftAnalyserM = sharedAudioCtx.createAnalyser();
+    const fftAnalyserS = sharedAudioCtx.createAnalyser();
+    fftAnalyserM.fftSize = initialFftSize;
+    fftAnalyserS.fftSize = initialFftSize;
+    fftAnalyserM.smoothingTimeConstant = 0.0;
+    fftAnalyserS.smoothingTimeConstant = 0.0;
+
     const analyserL = sharedAudioCtx.createAnalyser();
     const analyserR = sharedAudioCtx.createAnalyser();
     analyserL.fftSize = timeFftSize;
@@ -2305,6 +3332,15 @@ async function addTabForFft(preLinkTabId = null) {
     splitter.connect(fftAnalyserR, 1);
     splitter.connect(analyserL, 0);
     splitter.connect(analyserR, 1);
+
+    splitter.connect(midBus, 0);
+    splitter.connect(midBus, 1);
+    midBus.connect(fftAnalyserM);
+
+    splitter.connect(sideBus, 0);
+    splitter.connect(sideInvertR, 1);
+    sideInvertR.connect(sideBus);
+    sideBus.connect(fftAnalyserS);
 
     // Exact ITU-R BS.1770-4 / EBU R128 K-Weighting chain (IIRFilterNode matching Full Scan)
     const kChain = AA.createKWeightingNodes(sharedAudioCtx);
@@ -2335,8 +3371,13 @@ async function addTabForFft(preLinkTabId = null) {
         sourceNode,
         stereoBus,
         splitter,
+        midBus,
+        sideBus,
+        sideInvertR,
         fftAnalyserL,
         fftAnalyserR,
+        fftAnalyserM,
+        fftAnalyserS,
         analyserL,
         analyserR,
         ...kChain.nodes,
@@ -2346,6 +3387,8 @@ async function addTabForFft(preLinkTabId = null) {
       ],
       fftAnalyserL,
       fftAnalyserR,
+      fftAnalyserM,
+      fftAnalyserS,
       analyserL,
       analyserR,
       kAnalyserL,
@@ -2809,6 +3852,7 @@ window.addEventListener("resize", () => {
   for (const probe of probes.values()) {
     if (probe.isFullScan) probe.renderFullScanStatic();
   }
+  if (compareState.active) renderComparePanel(false);
 });
 
 chrome.storage.onChanged.addListener((changes, area) => {
@@ -2930,6 +3974,25 @@ async function initDashboard() {
   onlyAudible = Boolean(userPrefs.onlyAudible);
   const chk = document.getElementById("chkOnlyAudible");
   if (chk) chk.checked = onlyAudible;
+  injectV12Styles();
+  const pickBtn = document.getElementById("btnPickFft");
+  if (pickBtn && pickBtn.parentNode && !document.getElementById("btnCompareTop")) {
+    const cmpTop = document.createElement("button");
+    cmpTop.id = "btnCompareTop";
+    cmpTop.className = "btn-ghost hidden";
+    cmpTop.textContent = "Compare A/B";
+    cmpTop.title = "Open A/B Overlaid Spectrum & Metric Delta Comparison";
+    cmpTop.addEventListener("click", () => {
+      if (compareState.active) {
+        compareState.active = false;
+        if (abPanelEl) abPanelEl.classList.add("hidden");
+        syncProbeCompareButtons();
+      } else {
+        openCompareStudio(null);
+      }
+    });
+    pickBtn.parentNode.insertBefore(cmpTop, pickBtn.nextSibling);
+  }
   updateProbesLayoutState();
   refreshTabs();
 }

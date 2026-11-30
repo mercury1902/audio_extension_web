@@ -590,6 +590,27 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return true;
   }
 
+  if (message.type === "SET_CHANNEL_MODE") {
+    (async () => {
+      const mode = AA.sanitizeChannelMode(message.channelMode);
+      if (!(await hasOffscreenDocument())) {
+        sendResponse({ ok: true, channelMode: mode });
+        return;
+      }
+      try {
+        const resp = await chrome.runtime.sendMessage({
+          target: "offscreen",
+          type: "OFFSCREEN_SET_CHANNEL_MODE",
+          channelMode: mode,
+        });
+        sendResponse(resp || { ok: true, channelMode: mode });
+      } catch {
+        sendResponse({ ok: false });
+      }
+    })();
+    return true;
+  }
+
   if (message.type === "SET_FFT_SIZE") {
     (async () => {
       if (!(await hasOffscreenDocument())) {

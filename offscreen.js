@@ -4,6 +4,8 @@ let mediaStream = null;
 let audioCtx = null;
 let fftAnalyserL = null;
 let fftAnalyserR = null;
+let fftAnalyserM = null;
+let fftAnalyserS = null;
 let analyserL = null;
 let analyserR = null;
 let kAnalyserL = null;
@@ -12,32 +14,35 @@ let timerId = null;
 
 let capturedTabId = null;
 let sampleRate = 48000;
-let freqData = null;
+let currentChannelMode = "lr";
+let freqDataByMode = null;
 let freqDataL = null;
 let freqDataR = null;
 let timeDataL = null;
 let timeDataR = null;
 let kTimeDataL = null;
 let kTimeDataR = null;
-let maxHold = null;
-let avgAccum = null;
-let avgSpec = null;
+let maxHoldByMode = null;
+let avgAccumByMode = null;
+let avgSpecByMode = null;
 
 let totalFrames = 0;
 let activeFrames = 0;
 let overallMaxDb = -160;
-let cachedCutoffHz = null;
-let cachedRefDb = -140;
-let cachedIsBrickwall = false;
+let cachedCutoffByMode = {
+  lr: { cutoffHz: null, refDb: -140, isBrickwall: false },
+  mid: { cutoffHz: null, refDb: -140, isBrickwall: false },
+  side: { cutoffHz: null, refDb: -140, isBrickwall: false },
+};
 let latestFrame = null;
 let resetSeq = 0;
 let uiActive = true;
 
-// Calibrated 30 cols/sec Waterfall History ring buffer (540 cols = exact 18.0s)
+// Calibrated 30 cols/sec Waterfall History ring buffers per channel mode (540 cols = 18.0s)
 const WF_HISTORY_COLS_PER_SEC = 30;
 const MAX_WF_HISTORY_COLS = 540;
-let wfHistory = [];
-let wfHistPendingBins = null;
+let wfHistoryByMode = { lr: [], mid: [], side: [] };
+let wfHistPendingByMode = { lr: null, mid: null, side: null };
 let wfHistLastTs = 0;
 let wfHistAccumSec = 0;
 
@@ -54,23 +59,51 @@ const DISPLAY_BINS = 128;
 const MIN_DB = -105;
 const MAX_DB = -15;
 
+function initModeBuffers(bins) {
+  freqDataByMode = {
+    lr: new Float32Array(bins),
+    mid: new Float32Array(bins),
+    side: new Float32Array(bins),
+  };
+  freqDataL = new Float32Array(bins);
+  freqDataR = new Float32Array(bins);
+  maxHoldByMode = {
+    lr: new Float32Array(bins).fill(-140),
+    mid: new Float32Array(bins).fill(-140),
+    side: new Float32Array(bins).fill(-140),
+  };
+  avgAccumByMode = {
+    lr: new Float64Array(bins),
+    mid: new Float64Array(bins),
+    side: new Float64Array(bins),
+  };
+  avgSpecByMode = {
+    lr: new Float32Array(bins).fill(-140),
+    mid: new Float32Array(bins).fill(-140),
+    side: new Float32Array(bins).fill(-140),
+  };
+}
+
+function resetCachedCutoffs() {
+  cachedCutoffByMode = {
+    lr: { cutoffHz: null, refDb: -140, isBrickwall: false },
+    mid: { cutoffHz: null, refDb: -140, isBrickwall: false },
+    side: { cutoffHz: null, refDb: -140, isBrickwall: false },
+  };
+}
+
 function resetSpectrum() {
   resetSeq += 1;
   if (fftAnalyserL) {
-    const bins = fftAnalyserL.frequencyBinCount;
-    maxHold = new Float32Array(bins).fill(-140);
-    avgAccum = new Float64Array(bins);
-    avgSpec = new Float32Array(bins).fill(-140);
+    initModeBuffers(fftAnalyserL.frequencyBinCount);
   }
   totalFrames = 0;
   activeFrames = 0;
   overallMaxDb = -160;
-  cachedCutoffHz = null;
-  cachedRefDb = -140;
-  cachedIsBrickwall = false;
+  resetCachedCutoffs();
   latestFrame = null;
-  wfHistory = [];
-  wfHistPendingBins = null;
+  wfHistoryByMode = { lr: [], mid: [], side: [] };
+  wfHistPendingByMode = { lr: null, mid: null, side: null };
   wfHistLastTs = 0;
   wfHistAccumSec = 0;
   smoothPhaseCorr = null;
@@ -93,19 +126,23 @@ function stopCapture() {
   }
   fftAnalyserL = null;
   fftAnalyserR = null;
+  fftAnalyserM = null;
+  fftAnalyserS = null;
   analyserL = null;
   analyserR = null;
   kAnalyserL = null;
   kAnalyserR = null;
   capturedTabId = null;
   latestFrame = null;
-  freqData = null;
+  freqDataByMode = null;
   freqDataL = null;
   freqDataR = null;
-  avgAccum = null;
-  avgSpec = null;
-  wfHistory = [];
-  wfHistPendingBins = null;
+  maxHoldByMode = null;
+  avgAccumByMode = null;
+  avgSpecByMode = null;
+  resetCachedCutoffs();
+  wfHistoryByMode = { lr: [], mid: [], side: [] };
+  wfHistPendingByMode = { lr: null, mid: null, side: null };
   wfHistLastTs = 0;
   wfHistAccumSec = 0;
   smoothPhaseCorr = null;
@@ -182,20 +219,28 @@ function quantizeColumnForHistory(dbBins) {
   return col;
 }
 
-function recordCalibratedWaterfallHistory(liveBins) {
+function recordCalibratedWaterfallHistory(binsByMode) {
   const now = performance.now();
-  if (!wfHistPendingBins || wfHistPendingBins.length !== liveBins.length) {
-    wfHistPendingBins = Float32Array.from(liveBins);
-  } else {
-    for (let i = 0; i < liveBins.length; i++) {
-      if (liveBins[i] > wfHistPendingBins[i]) wfHistPendingBins[i] = liveBins[i];
+  const modes = ["lr", "mid", "side"];
+
+  for (const m of modes) {
+    const src = binsByMode[m];
+    const pend = wfHistPendingByMode[m];
+    if (!pend || pend.length !== src.length) {
+      wfHistPendingByMode[m] = Float32Array.from(src);
+    } else {
+      for (let i = 0; i < src.length; i++) {
+        if (src[i] > pend[i]) pend[i] = src[i];
+      }
     }
   }
 
   if (!wfHistLastTs) {
     wfHistLastTs = now;
-    wfHistory.push(quantizeColumnForHistory(wfHistPendingBins));
-    wfHistPendingBins = null;
+    for (const m of modes) {
+      wfHistoryByMode[m].push(quantizeColumnForHistory(wfHistPendingByMode[m]));
+      wfHistPendingByMode[m] = null;
+    }
     return;
   }
 
@@ -206,31 +251,61 @@ function recordCalibratedWaterfallHistory(liveBins) {
   const stepSec = 1 / WF_HISTORY_COLS_PER_SEC;
   let steps = 0;
   while (wfHistAccumSec >= stepSec && steps < 4) {
-    wfHistory.push(quantizeColumnForHistory(wfHistPendingBins || liveBins));
-    if (wfHistory.length > MAX_WF_HISTORY_COLS) wfHistory.shift();
+    for (const m of modes) {
+      const hist = wfHistoryByMode[m];
+      hist.push(quantizeColumnForHistory(wfHistPendingByMode[m] || binsByMode[m]));
+      if (hist.length > MAX_WF_HISTORY_COLS) hist.shift();
+    }
     wfHistAccumSec -= stepSec;
     steps += 1;
   }
   if (steps > 0) {
-    wfHistPendingBins = null;
+    for (const m of modes) wfHistPendingByMode[m] = null;
     if (steps === 4) wfHistAccumSec = 0;
   }
 }
 
-function readStereoFftMax() {
+function readAllChannelSpectra() {
   fftAnalyserL.getFloatFrequencyData(freqDataL);
   fftAnalyserR.getFloatFrequencyData(freqDataR);
-  for (let i = 0; i < freqData.length; i++) {
+  const lr = freqDataByMode.lr;
+  for (let i = 0; i < lr.length; i++) {
     const l = freqDataL[i];
     const r = freqDataR[i];
-    freqData[i] = l > r ? l : r;
+    lr[i] = l > r ? l : r;
   }
+  if (fftAnalyserM) fftAnalyserM.getFloatFrequencyData(freqDataByMode.mid);
+  if (fftAnalyserS) fftAnalyserS.getFloatFrequencyData(freqDataByMode.side);
+}
+
+function refreshCutoffForMode(mode) {
+  if (!maxHoldByMode) return;
+  const maxH = maxHoldByMode[mode];
+  const avgS = avgSpecByMode[mode];
+  const avgA = avgAccumByMode[mode];
+  if (avgS && avgA && activeFrames > 0) {
+    const invFrames = 1 / activeFrames;
+    for (let i = 0; i < avgS.length; i++) {
+      avgS[i] = avgA[i] * invFrames;
+    }
+  }
+  const res = AA.detectCutoffHz(
+    maxH,
+    sampleRate,
+    currentFftSize,
+    activeFrames > 0 ? avgS : null
+  );
+  cachedCutoffByMode[mode] = {
+    cutoffHz: res.cutoffHz,
+    refDb: res.refDb,
+    isBrickwall: res.isBrickwall,
+  };
 }
 
 function analyzeTick() {
-  if (!fftAnalyserL || !fftAnalyserR || !freqData || !maxHold) return;
+  if (!fftAnalyserL || !fftAnalyserR || !freqDataByMode || !maxHoldByMode) return;
 
-  readStereoFftMax();
+  readAllChannelSpectra();
   if (analyserL && analyserR && timeDataL && timeDataR) {
     analyserL.getFloatTimeDomainData(timeDataL);
     analyserR.getFloatTimeDomainData(timeDataR);
@@ -241,71 +316,70 @@ function analyzeTick() {
   }
   totalFrames += 1;
 
+  const lrFreq = freqDataByMode.lr;
   const binHz = sampleRate / currentFftSize;
-  const midStart = Math.min(freqData.length - 1, Math.floor(300 / binHz));
-  const midEnd = Math.min(freqData.length - 1, Math.max(midStart, Math.floor(5000 / binHz)));
+  const midStart = Math.min(lrFreq.length - 1, Math.floor(300 / binHz));
+  const midEnd = Math.min(lrFreq.length - 1, Math.max(midStart, Math.floor(5000 / binHz)));
 
   let frameMidPeak = -160;
   for (let i = midStart; i <= midEnd; i++) {
-    if (freqData[i] > frameMidPeak) frameMidPeak = freqData[i];
+    if (lrFreq[i] > frameMidPeak) frameMidPeak = lrFreq[i];
   }
   if (frameMidPeak > overallMaxDb) overallMaxDb = frameMidPeak;
 
   if (frameMidPeak > -64) {
     activeFrames += 1;
-    for (let i = 0; i < freqData.length; i++) {
-      const raw = freqData[i];
-      const val = raw > -140 ? raw : -140;
-      if (val > maxHold[i]) {
-        maxHold[i] = val;
-      }
-      if (avgAccum) {
-        avgAccum[i] += val;
+    for (const m of ["lr", "mid", "side"]) {
+      const fArr = freqDataByMode[m];
+      const maxH = maxHoldByMode[m];
+      const avgA = avgAccumByMode[m];
+      for (let i = 0; i < fArr.length; i++) {
+        const raw = fArr[i];
+        const val = raw > -140 ? raw : -140;
+        if (val > maxH[i]) maxH[i] = val;
+        avgA[i] += val;
       }
     }
   }
 
-  if (totalFrames % CUTOFF_EVERY_N_TICKS === 0 || cachedCutoffHz === null) {
-    if (avgSpec && avgAccum && activeFrames > 0) {
-      const invFrames = 1 / activeFrames;
-      for (let i = 0; i < avgSpec.length; i++) {
-        avgSpec[i] = avgAccum[i] * invFrames;
-      }
-    }
-    const res = AA.detectCutoffHz(
-      maxHold,
-      sampleRate,
-      currentFftSize,
-      activeFrames > 0 ? avgSpec : null
-    );
-    cachedCutoffHz = res.cutoffHz;
-    cachedRefDb = res.refDb;
-    cachedIsBrickwall = res.isBrickwall;
+  const activeCache = cachedCutoffByMode[currentChannelMode];
+  if (totalFrames % CUTOFF_EVERY_N_TICKS === 0 || activeCache.cutoffHz === null) {
+    refreshCutoffForMode(currentChannelMode);
   }
 
   const activeSeconds = Number(((activeFrames * INTERVAL_MS) / 1000).toFixed(1));
   const drmSilentWarning =
     totalFrames * INTERVAL_MS > 3000 && activeFrames === 0 && overallMaxDb < -95;
 
-  const liveBins = AA.downsampleForCanvas(freqData, DISPLAY_BINS);
-  const maxBins = AA.downsampleForCanvas(maxHold, DISPLAY_BINS);
-  const logLiveBins = AA.computeLog31Bins(freqData, sampleRate, currentFftSize);
-  const logMaxBins = AA.computeLog31Bins(maxHold, sampleRate, currentFftSize);
-  const dynamics = computeStereoAndEbu(timeDataL, timeDataR, kTimeDataL, kTimeDataR);
+  const binsByMode = {
+    lr: AA.downsampleForCanvas(freqDataByMode.lr, DISPLAY_BINS),
+    mid: AA.downsampleForCanvas(freqDataByMode.mid, DISPLAY_BINS),
+    side: AA.downsampleForCanvas(freqDataByMode.side, DISPLAY_BINS),
+  };
+  recordCalibratedWaterfallHistory(binsByMode);
 
-  recordCalibratedWaterfallHistory(liveBins);
+  const selFreq = freqDataByMode[currentChannelMode];
+  const selMax = maxHoldByMode[currentChannelMode];
+  const selCut = cachedCutoffByMode[currentChannelMode];
+
+  const liveBins = binsByMode[currentChannelMode];
+  const maxBins = AA.downsampleForCanvas(selMax, DISPLAY_BINS);
+  const logLiveBins = AA.computeLog31Bins(selFreq, sampleRate, currentFftSize);
+  const logMaxBins = AA.computeLog31Bins(selMax, sampleRate, currentFftSize);
+  const dynamics = computeStereoAndEbu(timeDataL, timeDataR, kTimeDataL, kTimeDataR);
 
   latestFrame = {
     capturing: true,
     tabId: capturedTabId,
     resetSeq,
+    channelMode: currentChannelMode,
     fftSize: currentFftSize,
     sampleRate,
     nyquist: sampleRate / 2,
     activeSeconds,
-    cutoffHz: cachedCutoffHz,
-    isBrickwall: cachedIsBrickwall,
-    refDb: Math.round(cachedRefDb),
+    cutoffHz: selCut.cutoffHz,
+    isBrickwall: selCut.isBrickwall,
+    refDb: Math.round(selCut.refDb),
     drmSilentWarning,
     liveBins,
     maxBins,
@@ -325,45 +399,50 @@ function analyzeTick() {
   }
 }
 
+function setChannelMode(newMode) {
+  const valid = AA.sanitizeChannelMode(newMode);
+  currentChannelMode = valid;
+  if (fftAnalyserL && maxHoldByMode) {
+    refreshCutoffForMode(valid);
+  }
+  return currentChannelMode;
+}
+
 function setFftSize(newSize) {
   const valid = AA.sanitizeFftSize(newSize);
   if (valid === currentFftSize && fftAnalyserL) return currentFftSize;
   const prevFftSize = currentFftSize;
   currentFftSize = valid;
-  if (fftAnalyserL && fftAnalyserR) {
-    const prevMaxHold = maxHold;
-    let prevAvgSpec = null;
-    if (avgSpec && avgAccum && activeFrames > 0) {
-      const invFrames = 1 / activeFrames;
-      for (let i = 0; i < avgSpec.length; i++) avgSpec[i] = avgAccum[i] * invFrames;
-      prevAvgSpec = avgSpec;
+  if (fftAnalyserL && fftAnalyserR && maxHoldByMode) {
+    const prevMaxByMode = { ...maxHoldByMode };
+    const prevAvgByMode = {};
+    for (const m of ["lr", "mid", "side"]) {
+      if (avgSpecByMode[m] && avgAccumByMode[m] && activeFrames > 0) {
+        const invFrames = 1 / activeFrames;
+        for (let i = 0; i < avgSpecByMode[m].length; i++) {
+          avgSpecByMode[m][i] = avgAccumByMode[m][i] * invFrames;
+        }
+        prevAvgByMode[m] = avgSpecByMode[m];
+      }
     }
+
     fftAnalyserL.fftSize = currentFftSize;
     fftAnalyserR.fftSize = currentFftSize;
+    if (fftAnalyserM) fftAnalyserM.fftSize = currentFftSize;
+    if (fftAnalyserS) fftAnalyserS.fftSize = currentFftSize;
     const newBins = fftAnalyserL.frequencyBinCount;
-    freqData = new Float32Array(newBins);
-    freqDataL = new Float32Array(newBins);
-    freqDataR = new Float32Array(newBins);
-    maxHold = AA.resampleMaxHold(prevMaxHold, prevFftSize, newBins, currentFftSize);
-    avgSpec = prevAvgSpec
-      ? AA.resampleMaxHold(prevAvgSpec, prevFftSize, newBins, currentFftSize)
-      : new Float32Array(newBins).fill(-140);
-    avgAccum = new Float64Array(newBins);
-    if (activeFrames > 0 && prevAvgSpec) {
-      for (let i = 0; i < newBins; i++) avgAccum[i] = avgSpec[i] * activeFrames;
+
+    initModeBuffers(newBins);
+    for (const m of ["lr", "mid", "side"]) {
+      maxHoldByMode[m] = AA.resampleMaxHold(prevMaxByMode[m], prevFftSize, newBins, currentFftSize);
+      if (prevAvgByMode[m] && activeFrames > 0) {
+        avgSpecByMode[m] = AA.resampleMaxHold(prevAvgByMode[m], prevFftSize, newBins, currentFftSize);
+        for (let i = 0; i < newBins; i++) {
+          avgAccumByMode[m][i] = avgSpecByMode[m][i] * activeFrames;
+        }
+      }
     }
-    // Preserve activeFrames, wfHistory, EBU R128 & Stereo state on FFT switches
-    const res = AA.detectCutoffHz(
-      maxHold,
-      sampleRate,
-      currentFftSize,
-      activeFrames > 0 ? avgSpec : null
-    );
-    if (res.cutoffHz) {
-      cachedCutoffHz = res.cutoffHz;
-      cachedRefDb = res.refDb;
-      cachedIsBrickwall = res.isBrickwall;
-    }
+    refreshCutoffForMode(currentChannelMode);
   }
   return currentFftSize;
 }
@@ -432,11 +511,35 @@ async function startCapture(tabId, streamId, requestedFftSize) {
   analyserL.fftSize = timeBufSize;
   analyserR.fftSize = timeBufSize;
 
+  // Mid = 0.5*(L+R) & Side = 0.5*(L-R) real-time matrix buses
+  const midBus = audioCtx.createGain();
+  midBus.gain.value = 0.5;
+  const sideBus = audioCtx.createGain();
+  sideBus.gain.value = 0.5;
+  const sideInvertR = audioCtx.createGain();
+  sideInvertR.gain.value = -1.0;
+
+  fftAnalyserM = audioCtx.createAnalyser();
+  fftAnalyserS = audioCtx.createAnalyser();
+  fftAnalyserM.fftSize = currentFftSize;
+  fftAnalyserS.fftSize = currentFftSize;
+  fftAnalyserM.smoothingTimeConstant = 0.0;
+  fftAnalyserS.smoothingTimeConstant = 0.0;
+
   stereoBus.connect(splitter);
   splitter.connect(fftAnalyserL, 0);
   splitter.connect(fftAnalyserR, 1);
   splitter.connect(analyserL, 0);
   splitter.connect(analyserR, 1);
+
+  splitter.connect(midBus, 0);
+  splitter.connect(midBus, 1);
+  midBus.connect(fftAnalyserM);
+
+  splitter.connect(sideBus, 0);
+  splitter.connect(sideInvertR, 1);
+  sideInvertR.connect(sideBus);
+  sideBus.connect(fftAnalyserS);
 
   // Exact ITU-R BS.1770-4 / EBU R128 K-Weighting chain (IIRFilterNode matching Full Scan)
   const kChain = AA.createKWeightingNodes(audioCtx);
@@ -453,16 +556,11 @@ async function startCapture(tabId, streamId, requestedFftSize) {
   kSplitter.connect(kAnalyserR, 1);
 
   const bins = fftAnalyserL.frequencyBinCount;
-  freqData = new Float32Array(bins);
-  freqDataL = new Float32Array(bins);
-  freqDataR = new Float32Array(bins);
+  initModeBuffers(bins);
   timeDataL = new Float32Array(timeBufSize);
   timeDataR = new Float32Array(timeBufSize);
   kTimeDataL = new Float32Array(timeBufSize);
   kTimeDataR = new Float32Array(timeBufSize);
-  maxHold = new Float32Array(bins).fill(-140);
-  avgAccum = new Float64Array(bins);
-  avgSpec = new Float32Array(bins).fill(-140);
 
   capturedTabId = tabId;
   uiActive = true;
@@ -470,11 +568,9 @@ async function startCapture(tabId, streamId, requestedFftSize) {
   totalFrames = 0;
   activeFrames = 0;
   overallMaxDb = -160;
-  cachedCutoffHz = null;
-  cachedRefDb = -140;
-  cachedIsBrickwall = false;
-  wfHistory = [];
-  wfHistPendingBins = null;
+  resetCachedCutoffs();
+  wfHistoryByMode = { lr: [], mid: [], side: [] };
+  wfHistPendingByMode = { lr: null, mid: null, side: null };
   wfHistLastTs = 0;
   wfHistAccumSec = 0;
   smoothPhaseCorr = null;
@@ -528,6 +624,12 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return;
   }
 
+  if (message.type === "OFFSCREEN_SET_CHANNEL_MODE") {
+    const applied = setChannelMode(message.channelMode);
+    sendResponse({ ok: true, channelMode: applied });
+    return;
+  }
+
   if (message.type === "OFFSCREEN_SET_FFT_SIZE") {
     const applied = setFftSize(message.fftSize);
     sendResponse({ ok: true, fftSize: applied });
@@ -542,13 +644,20 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
   if (message.type === "OFFSCREEN_GET_STATE") {
     uiActive = true;
+    const hist = wfHistoryByMode[currentChannelMode] || [];
     sendResponse(
       latestFrame
-        ? { ...latestFrame, wfHistory, wfHistoryColsPerSec: WF_HISTORY_COLS_PER_SEC }
+        ? {
+            ...latestFrame,
+            channelMode: currentChannelMode,
+            wfHistory: hist,
+            wfHistoryColsPerSec: WF_HISTORY_COLS_PER_SEC,
+          }
         : {
             capturing: Boolean(mediaStream),
             tabId: capturedTabId,
             resetSeq,
+            channelMode: currentChannelMode,
             fftSize: currentFftSize,
             sampleRate,
             nyquist: sampleRate / 2,
